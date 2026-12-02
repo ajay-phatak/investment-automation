@@ -179,6 +179,7 @@ def _looks_like_model_unavailable(*chunks: str) -> bool:
     for the rest of the process."""
     blob = "\n".join(c for c in chunks if c).lower()
     return ("not_found" in blob or "404" in blob
+            or "does not support this model" in blob   # CLI too old for the model
             or ("model" in blob and any(s in blob for s in (
                 "not available", "no access", "does not exist",
                 "invalid", "unknown", "not supported"))))
@@ -245,6 +246,13 @@ def call_claude(prompt: str, allow_web: bool = True) -> str:
         if _looks_like_auth_failure(result.stdout, result.stderr):
             pass  # fall through — a model switch won't fix a dead token
         else:
+            # Surface why the preferred model failed — the CLI often reports
+            # the reason on stdout, and a bare exit code hid a stale-CLI
+            # version error for months.
+            reason = " | ".join(
+                s.strip() for s in (result.stderr, result.stdout) if s and s.strip())
+            if reason:
+                print(f"[{_ts()}] {model} error: {reason[:500]}")
             if _looks_like_model_unavailable(result.stdout, result.stderr):
                 # Preferred model is gone — stop probing it for this process.
                 _active_model = CLAUDE_FALLBACK_MODEL
