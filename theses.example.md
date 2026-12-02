@@ -36,3 +36,13 @@ Current MSO equity prices appear to assume a 12-18 month timeline for DEA Schedu
 ## Thesis: Offshore wind in the US is permanently impaired this cycle, but global wind is not
 
 The market is treating "wind" as a single trade and is dragging global wind names down with US offshore wind sentiment. I think this conflates two very different stories: US offshore wind is structurally impaired under the current administration (permitting freezes, federal lease pauses), but onshore wind in Europe and emerging markets continues to scale on independent policy drivers. Globally diversified wind exposure should be cheap relative to the actual cash-flow trajectory of the underlying utilities and developers, with the US offshore overhang as the sentiment anchor.
+
+## Topic: Solid-state battery commercialization
+
+```yaml
+id: solid-state-batteries   # optional stable identity; topics are research-only, no portfolio
+aliases: []
+status: active              # active | retired
+```
+
+I want to follow whether solid-state batteries are moving from lab results to real production. Meaningful: peer-reviewed results on energy density, cycle life or manufacturing yield; pilot-line or mass-production announcements; regulatory or safety-certification decisions; official industry data. Not meaningful: concept-car press releases, funding-round chatter, or recycled "breakthrough" headlines. Prefer primary sources (journals, company filings, standards bodies) over secondary coverage.

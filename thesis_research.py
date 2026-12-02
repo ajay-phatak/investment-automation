@@ -576,34 +576,68 @@ def parse_thesis_control(body: str) -> tuple[dict, str, list[dict]]:
     return control, body.strip(), amendments
 
 
-def parse_theses(path: Path) -> tuple[str, list[dict]]:
-    """Parse a theses Markdown file into (strategy_preamble, [thesis, ...]).
-    Anything before the first `## Thesis:` heading is the preamble. Each thesis
-    carries its title and control-stripped body plus its identity and lifecycle
-    fields — see parse_thesis_control."""
+SECTION_HEADING_RE = re.compile(r"^##\s*(Thesis|Topic):\s*(.+?)\s*$",
+                                re.IGNORECASE | re.MULTILINE)
+TOPIC_STATUSES = {"active", "retired"}
+
+
+def parse_topic_control(body: str, title: str = "") -> dict:
+    """Identity/lifecycle for a `## Topic:` block. Reuses the thesis control
+    parser (same id/aliases/status semantics); only those three fields matter.
+    `status: watch` has no meaning for a topic (every active topic already gets
+    one lightweight call), so it is treated as active with a warning."""
+    control, clean_body, _ = parse_thesis_control(body)
+    status = control["status"]
+    if status not in TOPIC_STATUSES:
+        print(f"[{_ts()}] Warning: topic {title!r} has status {status!r} — "
+              "topics are only active or retired; treating as active.")
+        status = "active"
+    return {"id": control["id"], "aliases": control["aliases"], "status": status,
+            "retired_on": control["retired_on"], "retired_note": control["retired_note"],
+            "body": clean_body}
+
+
+def parse_research_file(path: Path) -> tuple[str, list[dict], list[dict]]:
+    """Parse the input file into (strategy_preamble, theses, topics). The file is
+    split on BOTH `## Thesis:` and `## Topic:` headings, so a topic can sit
+    anywhere after the preamble without leaking into the thesis above it (or the
+    reverse). The preamble is everything before the first heading of either kind."""
     text = path.read_text(encoding="utf-8")
-    matches = list(THESIS_HEADING_RE.finditer(text))
+    matches = list(SECTION_HEADING_RE.finditer(text))
     if not matches:
         raise ValueError(
-            f"No '## Thesis:' headings found in {path}. "
+            f"No '## Thesis:' or '## Topic:' headings found in {path}. "
             "See theses.example.md for the expected format."
         )
     preamble = text[: matches[0].start()].strip()
-    theses = []
+    theses, topics = [], []
     for i, m in enumerate(matches):
-        title = m.group(1).strip()
+        kind, title = m.group(1).lower(), m.group(2).strip()
         body_end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        control, body, amendments = parse_thesis_control(text[m.end():body_end].strip())
+        raw_body = text[m.end():body_end].strip()
+        if kind == "topic":
+            topic = parse_topic_control(raw_body, title)
+            topic["id"] = topic["id"] or thesis_key(title)
+            topic["title"] = title
+            topics.append(topic)
+            continue
+        control, body, amendments = parse_thesis_control(raw_body)
         thesis = dict(control)
         thesis["id"] = control["id"] or thesis_key(title)
         thesis["title"] = title
         thesis["body"] = body
         thesis["amendments"] = amendments
         theses.append(thesis)
+    return preamble, theses, topics
+
+
+def parse_theses(path: Path) -> tuple[str, list[dict]]:
+    """Parse a theses Markdown file into (strategy_preamble, [thesis, ...]).
+    Thin wrapper over parse_research_file that drops topics; topic sections are
+    still excluded from every thesis body and from the preamble."""
+    preamble, theses, _ = parse_research_file(path)
     return preamble, theses
 
-
-# ── Price enrichment ────────────────────────────────────────────────────────
 
 def _alpaca_invalid_symbol(error_text: str, symbols: list[str]) -> str | None:
     """Extract the symbol Alpaca rejected from an 'invalid symbol: X' error,
@@ -1906,12 +1940,14 @@ def render_calibration_section(current_records: list[dict], report_date: str,
 
 
 def write_sidecar(report_date: str, records: list[dict],
-                  scan_suggestions: list[dict] | None = None) -> None:
+                  scan_suggestions: list[dict] | None = None,
+                  topics: dict | None = None) -> None:
     """Persist the structured per-thesis history sidecar next to the report."""
     payload = {"report_date": report_date,
                "generated_at": datetime.now(ET).isoformat(),
                "theses": records,
-               "scan_suggestions": scan_suggestions or []}
+               "scan_suggestions": scan_suggestions or [],
+               "topics": topics or {}}
     _write_json_atomic(REPORTS_DIR / f"{report_date}_research.json", payload)
 
 
@@ -1934,6 +1970,242 @@ def deliver_to_obsidian(report_date: str, report_text: str) -> None:
         print(f"[{_ts()}] Report delivered to Obsidian → {dest}")
     except OSError as e:
         print(f"[{_ts()}] Obsidian delivery failed (report still saved locally): {e}")
+
+
+# ── Research topics ─────────────────────────────────────────────────────────
+#
+# Topics are non-investment subjects the user keeps an eye on. Each active topic
+# costs ONE web-enabled Claude call per week and renders as a terse, picky
+# "What changed this week" list plus a "Sources & detail" section. They have no
+# portfolio, no tickers and no enrichment — extract_tickers_from_response must
+# never be applied to topic output — and the investment Strategy Context is
+# deliberately NOT part of their prompt. Their history lives in the sidecar's
+# separate top-level "topics" key, which the thesis ledger never reads.
+
+TOPIC_WINDOW_DAYS = 7
+TOPIC_NO_UPDATES = "No real updates."
+TOPIC_NO_SOURCES = "Nothing new to source this week."
+TOPIC_CHANGED_HEADING = "#### What changed this week"
+TOPIC_SOURCES_HEADING = "#### Sources & detail"
+
+
+def topic_window(report_date: str) -> tuple[str, str]:
+    """(window_start, window_end) ISO dates: the 7 days ending at report_date."""
+    end = date.fromisoformat(report_date)
+    return (end - timedelta(days=TOPIC_WINDOW_DAYS)).isoformat(), end.isoformat()
+
+
+def build_topic_prompt(topic: dict, allow_web: bool, report_date: str,
+                       prior: tuple[str, dict] | None = None) -> str:
+    """One weekly research-update call for a topic. `prior` is the previous
+    week's (date, topic_record) from load_prior_topic, used only so the model
+    does not re-report an item it already surfaced."""
+    start, end = topic_window(report_date)
+    if allow_web:
+        search = (f"Use WebSearch to find developments published or announced between "
+                  f"{start} and {end} (inclusive). Search broadly and then read the "
+                  "primary sources, not just the headlines.")
+    else:
+        search = ("Web search is DISABLED this run. Report only what you can state with "
+                  f"confidence happened between {start} and {end}; if you cannot verify "
+                  f"anything, the answer is '{TOPIC_NO_UPDATES}'.")
+
+    continuity = ""
+    if prior:
+        prior_date, rec = prior
+        lines = []
+        for it in (rec.get("items") or []):
+            lines.append(f"- {it.get('headline', '')} ({it.get('date', '')}) "
+                         f"{it.get('url', '')}".rstrip())
+        shown = "\n".join(lines) if lines else "- (nothing was reported)"
+        continuity = (
+            f"\nLAST WEEK'S REPORT ({prior_date}) surfaced:\n{shown}\n"
+            "Do NOT report any of these again as new. Include one only if there is a "
+            "genuinely NEW development on it inside the window, and then say what is new.\n")
+
+    guidance = topic.get("body") or ("(no further guidance — use your judgment about "
+                                     "what matters for this subject)")
+    return f"""You are a research assistant producing one section of a weekly research digest. \
+This is NOT investment analysis: do not mention tickers, stocks, portfolios, or trades.
+
+TOPIC: {topic['title']}
+
+WHAT THE READER CARES ABOUT:
+{guidance}
+
+TIME WINDOW: {start} to {end}. Only things that happened or were published in this window count. \
+Anything dated before {start} is out of scope, even if it is interesting.
+{search}
+{continuity}
+THE BAR FOR "MEANINGFUL" IS HIGH. If WHAT THE READER CARES ABOUT defines what counts \
+as a meaningful item for this topic (e.g. new listings or price cuts matching criteria), \
+follow that definition instead of the default list below — the strictness still applies. \
+By default, report only:
+- new peer-reviewed results or notable preprints
+- regulatory or legal decisions
+- official data releases
+- major product or policy announcements
+- materially new facts that change what is known
+Do NOT report: opinion pieces or commentary, rehashes of already-known news, minor incremental \
+coverage of an old story, speculation or rumor, or anything older than the window.
+A short list is the expected outcome — often zero or one item. '{TOPIC_NO_UPDATES}' is a good, \
+honest answer. Padding the list to look productive is a failure.
+
+OUTPUT FORMAT (markdown, exactly these two sections, no preamble, no closing remarks):
+
+{TOPIC_CHANGED_HEADING}
+- One bullet per meaningful item, ONE line each, at most ~25 words, ending with an inline \
+markdown link to its primary source, e.g. `... finding stated plainly. [Outlet](https://...)`.
+- If nothing meaningful happened, write exactly `{TOPIC_NO_UPDATES}` and nothing else in this \
+section (no bullets, no explanation).
+
+{TOPIC_SOURCES_HEADING}
+- Expand each bullet above in a short paragraph (what happened, why it matters, how solid the \
+evidence is), followed by links to the relevant articles, studies, or primary source material. \
+Give each link as: title, outlet or journal, date, URL.
+- If there were no updates, write exactly one line: `{TOPIC_NO_SOURCES}`
+- Optionally add an `Also seen (below the bar)` list of at most 5 links for minor items that \
+did not clear the bar. Omit it if there is nothing worth listing.
+
+LINKS: every URL must be one you actually found via search this run. NEVER invent, guess, or \
+reconstruct a URL from memory. If you cannot find a link for an item, drop the item.
+
+After the two sections, end with this machine-readable block (it is stripped from the report). \
+`changed` is false when the section says '{TOPIC_NO_UPDATES}'; `items` lists the items from \
+'What changed this week' only:
+
+```yaml
+changed: true   # or false
+items:
+  - headline: "short headline"
+    date: "YYYY-MM-DD"
+    url: "https://..."
+```
+"""
+
+
+def split_topic_block(response: str) -> tuple[dict | None, str]:
+    """Find the trailing ```yaml block carrying a `changed` key, parse it, and
+    strip it from the text. Returns (meta_or_None, cleaned_text)."""
+    for m in YAML_BLOCK_RE.finditer(response):
+        try:
+            data = yaml.safe_load(m.group(1))
+        except yaml.YAMLError:
+            continue
+        if isinstance(data, dict) and "changed" in data:
+            return data, (response[: m.start()] + response[m.end():]).strip()
+    return None, response.strip()
+
+
+def normalize_topic_meta(meta: dict | None) -> dict:
+    """Coerce a raw topic meta block into {changed: bool, items: [{headline,date,url}]}."""
+    meta = meta or {}
+    raw_changed = meta.get("changed")
+    changed = (raw_changed if isinstance(raw_changed, bool)
+               else str(raw_changed).strip().lower() in ("true", "yes", "1"))
+    items = []
+    for it in (meta.get("items") or []):
+        if isinstance(it, dict) and (it.get("headline") or it.get("url")):
+            items.append({"headline": str(it.get("headline", "") or "").strip(),
+                          "date": str(it.get("date", "") or "").strip(),
+                          "url": str(it.get("url", "") or "").strip()})
+    return {"changed": changed, "items": items if changed else []}
+
+
+def unit_topic(unit: dict) -> dict:
+    """The topic identity payload for a manifest unit, in parse_research_file's
+    shape. Tolerates a missing payload by falling back to the title slug."""
+    t = {"id": None, "aliases": [], "status": "active"}
+    t.update(unit.get("topic") or {})
+    t["title"] = unit.get("title")
+    t["body"] = unit.get("body")
+    t["id"] = t.get("id") or thesis_key(unit.get("title") or "")
+    return t
+
+
+def load_prior_topic(keys: str | list[str], before_date: str) -> tuple[str, dict] | None:
+    """Most recent sidecar (date < before_date) holding a record for this topic
+    under any of `keys` (id plus aliases). Returns (prior_date, record) or None.
+    Old sidecars without a "topics" key are simply skipped."""
+    if isinstance(keys, str):
+        keys = [keys]
+    dated = sorted(
+        (p.name[:10], p) for p in REPORTS_DIR.glob("*_research.json")
+        if len(p.name[:10]) == 10 and p.name[:10] < before_date
+    )
+    for d, p in reversed(dated):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        topics = data.get("topics")
+        if not isinstance(topics, dict):
+            continue
+        for k in keys:
+            if isinstance(topics.get(k), dict):
+                return d, topics[k]
+    return None
+
+
+def _shape_topic_text(text: str) -> str:
+    """Make sure the two expected headings exist so the layout is stable even if
+    the model drifted: bare text becomes the 'What changed' body."""
+    text = (text or "").strip() or TOPIC_NO_UPDATES
+    if "what changed this week" not in text.lower():
+        text = f"{TOPIC_CHANGED_HEADING}\n\n{text}"
+    if "sources & detail" not in text.lower():
+        text += f"\n\n{TOPIC_SOURCES_HEADING}\n\n{TOPIC_NO_SOURCES}"
+    return text
+
+
+def make_topic_result(topic: dict, raw: str | None, error: str | None = None) -> dict:
+    """Normalize one topic's raw response (or failure) into a render/record dict."""
+    base = {"key": topic["id"], "keys": resolve_keys(topic), "title": topic["title"]}
+    if raw is None:
+        return {**base, "failed": True, "error": error, "text": None,
+                "meta": {"changed": False, "items": []}}
+    meta, cleaned = split_topic_block(raw)
+    return {**base, "failed": False, "error": None, "text": _shape_topic_text(cleaned),
+            "meta": normalize_topic_meta(meta)}
+
+
+def render_topic_section(result: dict) -> str:
+    if result.get("failed"):
+        why = f" ({result['error']})" if result.get("error") else ""
+        return (f"### {result['title']}\n\n"
+                f"> ⚠ Research failed this week{why} — it will be retried next run.")
+    return f"### {result['title']}\n\n{result['text']}"
+
+
+def render_research_updates(results: list[dict]) -> str | None:
+    """The `## Research Updates` section, or None when there are no topics."""
+    if not results:
+        return None
+    return "## Research Updates\n\n" + "\n\n".join(render_topic_section(r) for r in results)
+
+
+def build_topic_records(results: list[dict], report_date: str) -> dict:
+    """Sidecar records keyed by topic id. Failed topics write nothing, so next
+    week's continuity still sees the last successful record."""
+    return {r["key"]: {"key": r["key"], "title": r["title"], "date": report_date,
+                       "changed": r["meta"]["changed"], "items": r["meta"]["items"]}
+            for r in results if not r.get("failed")}
+
+
+def research_topic(topic: dict, allow_web: bool, report_date: str) -> dict:
+    """Full-run path: one Claude call for one topic. A failed call becomes a
+    'failed' result rather than a crash (auth failures still abort — every
+    remaining call would fail the same way)."""
+    prior = load_prior_topic(resolve_keys(topic), report_date)
+    try:
+        raw = call_claude(build_topic_prompt(topic, allow_web, report_date, prior),
+                          allow_web=allow_web)
+    except AuthError:
+        raise
+    except Exception as e:
+        print(f"[{_ts()}]   Topic research failed: {str(e)[:200]}")
+        return make_topic_result(topic, None, "call failed")
+    return make_topic_result(topic, raw)
 
 
 # ── Main flow ───────────────────────────────────────────────────────────────
@@ -1969,17 +2241,20 @@ def run(args: argparse.Namespace) -> str:
         sys.exit(1)
 
     print(f"[{_ts()}] Parsing {theses_path.name}...")
-    preamble, theses = parse_theses(theses_path)
-    print(f"[{_ts()}] Found {len(theses)} thesis/theses, "
+    preamble, theses, topics = parse_research_file(theses_path)
+    if getattr(args, "skip_topics", False):
+        topics = []
+    print(f"[{_ts()}] Found {len(theses)} thesis/theses, {len(topics)} topic(s), "
           f"{len(preamble)} chars of strategy preamble.")
 
     if args.thesis:
         needle = args.thesis.lower()
         theses = [t for t in theses if needle in t["title"].lower()]
-        if not theses:
-            print(f"No theses matched filter: {args.thesis!r}")
+        topics = [t for t in topics if needle in t["title"].lower()]
+        if not theses and not topics:
+            print(f"No theses or topics matched filter: {args.thesis!r}")
             sys.exit(1)
-        print(f"[{_ts()}] Filter matched {len(theses)} thesis/theses.")
+        print(f"[{_ts()}] Filter matched {len(theses)} thesis/theses, {len(topics)} topic(s).")
 
     # Retired theses cost nothing: no prompt, no prices, no sidecar record. They
     # surface only as a closed row in the ledger and as history the scan knows about.
@@ -2040,6 +2315,13 @@ def run(args: argparse.Namespace) -> str:
             "rendered_analysis": rendered, "portfolio_text": portfolio,
         })
 
+    # Research topics: one web call each, no tickers/enrichment/portfolio.
+    live_topics = [t for t in topics if t["status"] != "retired"]
+    topic_results: list[dict] = []
+    for i, topic in enumerate(live_topics, 1):
+        print(f"[{_ts()}] [{i}/{len(live_topics)}] Topic: {topic['title']!r}")
+        topic_results.append(research_topic(topic, allow_web, report_date))
+
     # Benchmark for performance comparison — enrich it unless a thesis already did.
     if not _is_priced(combined_enrichment.get(BENCHMARK_TICKER)):
         combined_enrichment.update(enrich_tickers([BENCHMARK_TICKER]))
@@ -2048,6 +2330,9 @@ def run(args: argparse.Namespace) -> str:
     calendar = render_catalyst_calendar(records, report_date)
     if calendar:
         sections.insert(0, calendar)
+    updates = render_research_updates(topic_results)
+    if updates:
+        sections.insert(0, updates)
 
     prior_suggestions = load_scan_suggestions(report_date)
 
@@ -2072,7 +2357,7 @@ def run(args: argparse.Namespace) -> str:
                                                prior_suggestions, combined_enrichment,
                                                build_alias_map(theses), retired))
 
-    header = (f"# Market Research — {report_date}\n\n"
+    header = (f"# Weekly Research — {report_date}\n\n"
               f"_Generated {datetime.now(ET).strftime('%Y-%m-%d %H:%M %Z')} from {theses_path.name}_\n"
               f"{token_countdown_line()}")
     report = f"{header}\n" + "\n\n---\n\n".join(sections) + "\n"
@@ -2086,7 +2371,8 @@ def run(args: argparse.Namespace) -> str:
         if args.thesis:
             print(f"[{_ts()}] Report saved → {out} (filtered run — history sidecar not written).")
         else:
-            write_sidecar(report_date, records, scan_records)
+            write_sidecar(report_date, records, scan_records,
+                          build_topic_records(topic_results, report_date))
             print(f"[{_ts()}] Report saved → {out} (+ history sidecar).")
         deliver_to_obsidian(report_date, report)
 
@@ -2143,12 +2429,12 @@ def save_manifest(path: Path, manifest: dict) -> None:
 THESIS_KINDS = ("thesis", "watch")   # units that carry a thesis, vs the scan
 
 
-def create_manifest(theses_path: Path, monday: date) -> dict:
+def create_manifest(theses_path: Path, monday: date, include_topics: bool = True) -> dict:
     """Build a fresh batch manifest from theses.md. The new-thesis scan is
     always appended as the final unit so it runs after the user's own theses.
     Retired theses get no unit at all — they cost no Claude call and are carried
     on the manifest only so the ledger and the scan still know about them."""
-    preamble, theses = parse_theses(theses_path)
+    preamble, theses, topics = parse_research_file(theses_path)
     units = []
     for i, t in enumerate([x for x in theses if x["status"] != "retired"], 1):
         units.append({
@@ -2166,6 +2452,22 @@ def create_manifest(theses_path: Path, monday: date) -> dict:
             "raw_response": None,        # legacy single-pass field; unused for theses now
             "analysis_response": None,   # pass 1: steel-man/devil's/indexes/stocks/notes
             "portfolio_response": None,  # pass 2: price-grounded portfolio/scenario/triggers
+            "researched_at": None,
+        })
+    # Topics are their own unit kind (NOT in THESIS_KINDS): one web call each,
+    # raw response stored, no portfolio pass and no tickers. Retired ones get no unit.
+    live_topics = [x for x in topics if x["status"] != "retired"] if include_topics else []
+    for i, t in enumerate(live_topics, 1):
+        units.append({
+            "id": f"topic-{i}",
+            "kind": "topic",
+            "title": t["title"],
+            "body": t["body"],
+            "topic": {"id": t["id"], "aliases": t["aliases"], "status": t["status"]},
+            "status": "pending",
+            "attempts": 0,
+            "last_error": None,
+            "raw_response": None,
             "researched_at": None,
         })
     units.append({
@@ -2238,7 +2540,8 @@ def run_research_next(args: argparse.Namespace) -> None:
         if not theses_path.exists():
             print(f"[{_ts()}] Theses file not found: {theses_path} — cannot start a batch.")
             sys.exit(1)
-        manifest = create_manifest(theses_path, monday)
+        manifest = create_manifest(theses_path, monday,
+                                   include_topics=not getattr(args, "skip_topics", False))
         save_manifest(mpath, manifest)
         print(f"[{_ts()}] Created batch {manifest['batch_date']} "
               f"with {len(manifest['units'])} units → {mpath.name}")
@@ -2294,6 +2597,12 @@ def run_research_next(args: argparse.Namespace) -> None:
                 portfolio = build_portfolio_section(preamble, thesis, analysis, enrichment)
             unit["analysis_response"] = analysis_raw   # raw (incl. meta block); assemble re-splits
             unit["portfolio_response"] = portfolio
+        elif unit["kind"] == "topic":
+            topic = unit_topic(unit)
+            prior = load_prior_topic(resolve_keys(topic), report_date)
+            unit["raw_response"] = call_claude(
+                build_topic_prompt(topic, allow_web, report_date, prior),
+                allow_web=allow_web)
         else:
             existing = [u["title"] for u in manifest["units"] if u["kind"] in THESIS_KINDS]
             unit["raw_response"] = call_claude(
@@ -2375,6 +2684,8 @@ def run_assemble(args: argparse.Namespace) -> None:
             all_tickers += extract_tickers_from_response(cleaned)
             all_tickers += [h["ticker"] for h in (prior[1].get("holdings") if prior else [])
                             if not h.get("is_option")]
+        elif u["kind"] == "topic":
+            continue   # topics carry no tickers — never run extraction on their output
         else:
             all_tickers += extract_tickers_from_response(u.get("raw_response") or "")
     all_tickers.append(BENCHMARK_TICKER)  # benchmark shares the same price snapshot
@@ -2409,7 +2720,16 @@ def run_assemble(args: argparse.Namespace) -> None:
     # Pass C — stitch in unit order, weaving placeholders + scan back in.
     sections: list[str] = []
     scan_records: list[dict] = []
+    topic_results: list[dict] = []
     for u in units:
+        if u["kind"] == "topic":
+            tp = unit_topic(u)
+            if u["status"] == "done":
+                topic_results.append(make_topic_result(tp, u.get("raw_response") or ""))
+            else:
+                topic_results.append(make_topic_result(
+                    tp, None, f"not researched this batch, {u['attempts']} attempt(s)"))
+            continue
         if u["status"] == "done":
             if u["kind"] in THESIS_KINDS:
                 sections.append(sec_by_id[u["id"]])
@@ -2429,6 +2749,9 @@ def run_assemble(args: argparse.Namespace) -> None:
     calendar = render_catalyst_calendar(records, report_date)
     if calendar:
         sections.insert(0, calendar)
+    updates = render_research_updates(topic_results)
+    if updates:
+        sections.insert(0, updates)
 
     retired = manifest.get("retired") or []
     sections.append(render_calibration_section(
@@ -2437,7 +2760,7 @@ def run_assemble(args: argparse.Namespace) -> None:
                         + retired),
         retired))
 
-    header = (f"# Market Research — {report_date}\n\n"
+    header = (f"# Weekly Research — {report_date}\n\n"
               f"_Weekend batch assembled {datetime.now(ET).strftime('%Y-%m-%d %H:%M %Z')} "
               f"from {manifest['theses_source']} · "
               f"{len(done)}/{len(units)} units researched_\n"
@@ -2454,7 +2777,8 @@ def run_assemble(args: argparse.Namespace) -> None:
     REPORTS_DIR.mkdir(exist_ok=True)
     out = REPORTS_DIR / f"{report_date}_research.md"
     out.write_text(report, encoding="utf-8")
-    write_sidecar(report_date, records, scan_records)
+    write_sidecar(report_date, records, scan_records,
+                  build_topic_records(topic_results, report_date))
     print(f"[{_ts()}] Report saved → {out} (+ history sidecar).")
     deliver_to_obsidian(report_date, report)
 
@@ -2483,6 +2807,7 @@ if __name__ == "__main__":
     parser.add_argument("--theses", help="Path to theses Markdown file (default: theses.md)")
     parser.add_argument("--thesis", help="Run only theses whose title contains this substring (case-insensitive)")
     parser.add_argument("--skip-new-thesis-scan", action="store_true", help="Skip the closing 'suggest new theses' pass")
+    parser.add_argument("--skip-topics", action="store_true", help="Skip research topics (`## Topic:` sections)")
     parser.add_argument("--test", action="store_true", help="Print report, don't save")
     parser.add_argument("--no-web", action="store_true", help="Disable WebSearch/WebFetch (faster, shallower)")
     mode = parser.add_mutually_exclusive_group()
