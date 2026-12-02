@@ -1,6 +1,6 @@
 # Market Research Agent
 
-Thesis-driven market research. You write down what you think the market is mispricing; the agent steel-mans and devil's-advocates each thesis, suggests indexes and stocks with potential upside/downside if your thesis is right, enriches every ticker with live price + 52-week range context, builds a balanced hypothetical mock portfolio expressing the thesis, and proposes one or two new theses worth considering.
+A weekly research report: thesis-driven market research plus **research topics** — non-investment subjects you keep an eye on, each getting a terse weekly "what changed" update with sources. You write down what you think the market is mispricing; the agent steel-mans and devil's-advocates each thesis, suggests indexes and stocks with potential upside/downside if your thesis is right, enriches every ticker with live price + 52-week range context, builds a balanced hypothetical mock portfolio expressing the thesis, and proposes one or two new theses worth considering.
 
 It runs weekly, tracks how your conviction in each thesis evolves, and backtests its own hypothetical mock portfolios over time.
 
@@ -13,7 +13,7 @@ It is **not** a portfolio tracker — it never sees your real positions. Inputs 
 1. You maintain `theses.md`, a plain Markdown file with one `## Thesis: …` block per belief.
 2. For each thesis the script makes **two** Claude Code CLI (`claude -p`) calls. The first **analysis** pass (WebSearch on) returns the steel man, devil's advocate, and suggested indexes/stocks. Those tickers are then priced (step 3) and fed into a second **portfolio** pass that sizes a mock ~$5,000 portfolio against the *live* prices — with real per-share prices and share counts — plus a scenario matrix and trigger logic.
 3. Tickers the model returns are deduplicated and enriched with live price + 52-week high/low via Alpaca (with yfinance fallback).
-4. A consolidated Markdown report is saved to `reports/{date}_research.md`.
+4. A consolidated Markdown report (`# Weekly Research — {date}`) is saved to `reports/{date}_research.md`. If you've defined research topics (see below), a **Research Updates** section comes first.
 
 > Why two passes: enrichment can only happen *after* the model names its tickers, so a single call would have to size the portfolio without knowing any prices. The second pass closes that gap so dollar allocations and share counts are grounded in real quotes.
 
@@ -99,7 +99,7 @@ the gap exists. A few sentences is plenty.
 ...
 ```
 
-Only `## Thesis:` headings are structural. Anything before the first one is treated as the strategy preamble.
+Only `## Thesis:` and `## Topic:` headings are structural. Anything before the first heading of either kind is treated as the strategy preamble.
 
 ### Thesis identity (optional)
 
@@ -216,13 +216,65 @@ still worth a full weekly work-up, just pointed at the residual rather than the
 original trade. On a `watch` thesis the mode is moot, since it suggests no names
 at all.
 
+## Research topics
+
+Besides investment theses, you can list subjects you simply want to keep an eye on.
+They use the same file, with a `## Topic:` heading, and may sit anywhere after the
+preamble (interleaved with theses is fine — each block ends at the next heading of
+either kind):
+
+````markdown
+## Topic: Solid-state battery commercialization
+
+```yaml
+id: solid-state-batteries   # optional; stable identity, same semantics as theses
+aliases: []
+status: active              # active | retired
+```
+
+What you care about in this subject, what counts as meaningful, sources you trust.
+````
+
+- `status: retired` skips the topic entirely (no call, not in the report). `watch`
+  has no meaning for a topic and is treated as `active` with a warning.
+- Topics are **not** investment-framed: the Strategy Context preamble is not sent,
+  and there are no tickers, enrichment, or portfolio pass.
+- **What the report shows.** A `## Research Updates` section at the very top, with
+  one block per topic:
+
+  ```
+  ### <Topic title>
+  #### What changed this week
+  - one terse line, ≲25 words, ending in a [source link](https://...)
+  #### Sources & detail
+  expanded paragraph(s) per bullet, with title / outlet / date / URL
+  ```
+
+  If nothing meaningful happened, "What changed this week" is exactly `No real
+  updates.` and "Sources & detail" is a single line.
+- **How pickiness works.** The prompt searches the 7 days ending on the report date
+  and sets a high bar: new peer-reviewed results or notable preprints, regulatory or
+  legal decisions, official data releases, major announcements, materially new facts.
+  Opinion, rehashes, minor follow-ups, speculation and older items are excluded, and
+  zero or one item is the expected outcome. Every URL must come from the model's own
+  search. Last week's items are fed back so a story isn't reported twice unless it
+  has a genuinely new development.
+- **History.** Each topic's items are stored under a separate `"topics"` key in the
+  sidecar (`reports/{date}_research.json`), keyed by id; the thesis ledger and
+  calibration ignore them.
+- **Cost.** One web-enabled Claude call per active topic per week. A failed call
+  shows a short "research failed this week" note and (in batch mode) is retried
+  like any other unit.
+- `--skip-topics` omits topics; `--thesis "substr"` filters topics by title too.
+
 ## Usage
 
 ```bash
 python thesis_research.py                          # all theses + new-thesis scan
 python thesis_research.py --theses path/to/x.md    # override input file
 python thesis_research.py --skip-new-thesis-scan   # only refresh existing
-python thesis_research.py --thesis "AI infra"      # filter by title substring
+python thesis_research.py --skip-topics            # theses only, no research topics
+python thesis_research.py --thesis "AI infra"      # filter theses and topics by title substring
 python thesis_research.py --test                   # print, don't save
 python thesis_research.py --no-web                 # disable WebSearch (faster, shallower)
 ```
@@ -251,7 +303,7 @@ How it works:
   on its first run of the weekend, snapshotting `theses.md` so mid-weekend edits
   can't corrupt an in-progress batch. Each subsequent run picks the next pending
   thesis (the new-thesis scan runs last) and fully finishes it — a web research
-  pass plus a price-grounded portfolio pass — recording both. A failed call leaves
+  pass plus a price-grounded portfolio pass — recording both. Research topics are units too (one web call each, run after the theses and before the scan). A failed call leaves
   the unit pending and a later run retries it from the top. **When that run
   finishes the last unit it assembles the report automatically** — no need to wait
   for Monday. Once the report exists, surplus weekend slots see it and no-op.
@@ -286,7 +338,7 @@ Because the batch auto-assembles once the last unit finishes, every slot after
 that no-ops — so the dense schedule costs nothing once the report is out. The
 duplicated second day is deliberate: if the machine is off for all of Saturday,
 Sunday alone still has 8 slots, enough to research every thesis plus the new-thesis
-scan. **If your book ever exceeds ~7 theses** (8 units incl. the scan, the per-day
+scan. **If your book ever exceeds ~7 units** (theses plus active topics, with the scan as the 8th — the per-day
 slot count), add more triggers to `setup_schedule.ps1` and re-run it (re-running
 is safe — it replaces the tasks).
 
