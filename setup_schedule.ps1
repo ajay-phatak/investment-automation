@@ -72,6 +72,15 @@ $weekendAction = New-ScheduledTaskAction -Execute $researchBat -WorkingDirectory
 $assembleTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At '7:00AM'
 $assembleAction  = New-ScheduledTaskAction -Execute $assembleBat -WorkingDirectory $scriptDir
 
+# New-ScheduledTaskTrigger stamps StartBoundary with the current UTC offset
+# (e.g. 00:00:00-04:00 in summer). An offset makes Task Scheduler anchor the
+# trigger to UTC, so after a daylight-saving change every slot drifts by an
+# hour (the Monday 7AM task became 6AM). Strip the offset so each trigger is
+# plain local wall-clock time and follows DST.
+foreach ($t in @($weekendTriggers) + @($assembleTrigger)) {
+    $t.StartBoundary = ([datetime]$t.StartBoundary).ToString('yyyy-MM-ddTHH:mm:ss')
+}
+
 # Replace any existing copies so re-running this script is idempotent. The
 # retired pre-flight task is included so it gets removed on re-run.
 foreach ($name in @($weekendTask, $assembleTask, $preflightTask)) {
