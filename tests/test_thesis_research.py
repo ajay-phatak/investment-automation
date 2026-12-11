@@ -29,21 +29,6 @@ def test_thesis_key_stable_across_cosmetic_edits():
     assert a == b
 
 
-# ── _to_float ───────────────────────────────────────────────────────────────
-
-@pytest.mark.parametrize("raw, expected", [
-    ("$1,234.56", 1234.56),
-    ("12%", 12.0),
-    (" 95.85 ", 95.85),
-    (42, 42.0),
-    ("—", None),
-    ("", None),
-    (None, None),
-])
-def test_to_float(raw, expected):
-    assert tr._to_float(raw) == expected
-
-
 # ── _load_dotenv ────────────────────────────────────────────────────────────
 
 def test_load_dotenv_sets_strips_and_skips(tmp_path, monkeypatch):
@@ -151,42 +136,6 @@ this is: [not, valid, yaml: ]:
     assert "NOT" not in tickers       # broken yaml block skipped entirely
 
 
-# ── parse_portfolio_table ───────────────────────────────────────────────────
-
-PORTFOLIO_MD = """### Mock Portfolio (~$5,000 hypothetical)
-
-| Ticker | Role | Shares | Price | Allocation | Weight | Rationale |
-|--------|------|--------|-------|------------|--------|-----------|
-| **IGV** | core | 15 | $95.85 | $1,437.75 | 28.8% | anchor |
-| SNOW | speculative | 3 | $238.26 | $714.78 | 14.3% | satellite |
-| ADBE calls | overlay | — | — | $250.00 | 5.0% | premium est. |
-| **Total** | | | | $4,902.53 | 98.1% | |
-
-Leftover cash: $97.47
-
-### Scenario Matrix
-| Scenario | What it looks like | Portfolio impact |
-|---|---|---|
-| base | fine | flat |
-"""
-
-
-def test_parse_portfolio_table_rows_options_and_total():
-    holdings = tr.parse_portfolio_table(PORTFOLIO_MD)
-    assert [h["ticker"] for h in holdings] == ["IGV", "SNOW", "ADBE calls"]
-    igv = holdings[0]
-    assert igv["shares"] == 15 and igv["entry_price"] == 95.85
-    assert igv["weight_pct"] == 28.8 and igv["is_option"] is False
-    option = holdings[2]
-    assert option["is_option"] is True and option["entry_price"] is None
-    # Scenario-matrix rows must not leak in as holdings
-    assert all(h["ticker"].lower() != "base" for h in holdings)
-
-
-def test_parse_portfolio_table_empty_input():
-    assert tr.parse_portfolio_table("") == []
-
-
 # ── Alpaca batch-poisoning guard ────────────────────────────────────────────
 
 def test_alpaca_invalid_symbol_extraction():
@@ -198,7 +147,7 @@ def test_alpaca_invalid_symbol_extraction():
     assert tr._alpaca_invalid_symbol("rate limit exceeded", symbols) is None
 
 
-# ── _is_priced / position_pct ───────────────────────────────────────────────
+# ── _is_priced / _week_change ───────────────────────────────────────────────
 
 def test_is_priced():
     assert tr._is_priced({"price": 10.0}) is True
@@ -208,60 +157,86 @@ def test_is_priced():
     assert tr._is_priced({}) is False
 
 
-def test_position_pct():
-    assert tr.position_pct(75, 50, 100) == "50%"
-    assert tr.position_pct(50, 50, 50) == "n/a"  # degenerate range
+def test_week_change():
+    assert tr._week_change(110.0, 100.0) == pytest.approx(0.10)
+    assert tr._week_change(95.0, 100.0) == pytest.approx(-0.05)
+    assert tr._week_change(100.0, None) is None       # not enough history
+    assert tr._week_change(100.0, 0) is None          # zero base
+    assert tr._week_change(float("nan"), 100.0) is None
 
 
-# ── compute_weekly_return ───────────────────────────────────────────────────
+# ── render_names_to_watch ───────────────────────────────────────────────────
 
-def _h(ticker, entry, weight, is_option=False):
-    return {"ticker": ticker, "role": "core", "shares": 1,
-            "entry_price": entry, "weight_pct": weight, "is_option": is_option}
+ANALYSIS_NEW_FORMAT = """### For
+- Capex guidance raised 30% at three hyperscalers in Q2.
 
+### Against
+- Training scaling may be hitting diminishing returns.
 
-def test_compute_weekly_return_weights_and_exclusions():
-    prior = [
-        _h("AAA", 100.0, 60.0),
-        _h("BBB", 200.0, 40.0),
-        _h("CCC calls", None, 5.0, is_option=True),
-        _h("DDD", 50.0, 10.0),  # no current price -> excluded
-    ]
-    enrichment = {
-        "AAA": {"price": 110.0, "low_52w": 90, "high_52w": 120},
-        "BBB": {"price": 190.0, "low_52w": 150, "high_52w": 250},
-    }
-    legs, weekly = tr.compute_weekly_return(prior, enrichment)
-    # (+10% * 60 + -5% * 40) / (60 + 40) = +4%
-    assert weekly == pytest.approx(0.04)
-    statuses = {l["ticker"]: l["status"] for l in legs}
-    assert statuses["AAA"] == "ok"
-    assert "excluded" in statuses["CCC calls"]
-    assert "excluded" in statuses["DDD"]
+### Indexes
 
+```yaml
+upside: [SMH]
+downside: []
+```
 
-def test_compute_weekly_return_nothing_priceable():
-    legs, weekly = tr.compute_weekly_return([_h("AAA", 100.0, 50.0)], {})
-    assert weekly is None
-    assert legs[0]["status"] == "no current price (excluded)"
+### Stocks
 
+```yaml
+upside: [NVDA, GONE]
+downside: [TLRY]
+```
 
-# ── render_ticker_table ─────────────────────────────────────────────────────
+### Notes
+**SMH**: broad semis exposure to the capex cycle.
+**NVDA**: sells the accelerators every buyer needs.
+- **TLRY**: loses if the rescheduling slips.
+"""
 
-def test_render_ticker_table_priced_and_error_rows():
-    yaml_text = "upside: [AAA]\ndownside: [BBB]"
-    enrichment = {
-        "AAA": {"price": 110.0, "low_52w": 90.0, "high_52w": 120.0},
-        "BBB": {"error": "no data"},
-    }
-    table = tr.render_ticker_table(yaml_text, enrichment)
-    assert "| AAA | upside | $110.00 |" in table
-    assert "_no data_" in table
+WATCH_PX = {
+    "SMH": {"price": 250.0, "low_52w": 150.0, "high_52w": 260.0, "chg_1w": 0.0312},
+    "NVDA": {"price": 120.5, "low_52w": 80.0, "high_52w": 140.0, "chg_1w": -0.021},
+    "GONE": {"error": "no data (delisted, OTC, or invalid?)"},
+}
 
 
-def test_render_ticker_table_non_ticker_yaml_left_fenced():
-    out = tr.render_ticker_table("just_a_key: 42", {})
-    assert out.startswith("```yaml")
+def test_names_to_watch_one_table_indexes_first_with_notes_as_why():
+    out = tr.render_names_to_watch(ANALYSIS_NEW_FORMAT, WATCH_PX)
+    # For/Against stay; the three machine sections collapse into one table
+    assert out.startswith("### For") and "### Against" in out
+    for gone in ("### Indexes", "### Stocks", "### Notes", "```yaml", "upside:"):
+        assert gone not in out
+    assert out.count("### Names to watch") == 1
+    rows = [l for l in out.splitlines() if l.startswith("| ") and "Ticker" not in l]
+    assert [r.split(" | ")[0] for r in rows] == ["| SMH", "| NVDA", "| GONE", "| TLRY"]
+    assert "| Ticker | Side | Price | 1w | Why |" in out
+    assert "| SMH | up | $250.00 | +3.1% | broad semis exposure to the capex cycle. |" in out
+    assert "| NVDA | up | $120.50 | -2.1% | sells the accelerators every buyer needs. |" in out
+    # the Notes prefix is stripped, including a bulleted note
+    assert "**NVDA**" not in out and "| TLRY | down | — | — | loses if the rescheduling slips. |" in out
+
+
+def test_names_to_watch_unpriced_ticker_and_missing_note_show_dashes():
+    out = tr.render_names_to_watch(ANALYSIS_NEW_FORMAT, WATCH_PX)
+    assert "| GONE | up | — | — | — |" in out          # errored enrichment, no note
+    # priced but no 1w field (older enrichment) -> price shown, change dashed
+    no_week = {"SMH": {"price": 250.0, "low_52w": 150.0, "high_52w": 260.0}}
+    assert "| SMH | up | $250.00 | — |" in tr.render_names_to_watch(ANALYSIS_NEW_FORMAT, no_week)
+
+
+def test_names_to_watch_leaves_text_without_ticker_blocks_alone():
+    watch_text = "### Since last week\n- nothing\n\n### Does this still deserve watching?\n- no\n"
+    assert tr.render_names_to_watch(watch_text, {}) == watch_text
+
+
+def test_names_to_watch_reads_an_old_style_stored_response():
+    old = ("### Steel man (best arguments FOR the thesis)\n- a\n\n"
+           "### Devil's advocate (best arguments AGAINST the thesis)\n- b\n\n"
+           "### Indexes\n\n```yaml\nupside: [SMH]\ndownside: []\n```\n\n"
+           "### Notes\n**SMH**: semis.\n")
+    out = tr.render_names_to_watch(old, WATCH_PX)
+    assert "### Steel man (best arguments FOR the thesis)" in out   # left as-is
+    assert "| SMH | up | $250.00 | +3.1% | semis. |" in out
 
 
 # ── parse_theses / upcoming_monday ──────────────────────────────────────────
@@ -293,15 +268,15 @@ def test_upcoming_monday():
     assert tr.upcoming_monday(date(2026, 6, 15)) == date(2026, 6, 15)  # Mon -> same
 
 
-# ── benchmark math through compute_and_render ───────────────────────────────
+# ── compute_and_render: conviction line, next catalyst, record shape ────────
 
 META = {"conviction": 3, "direction": "up", "conviction_note": "", "catalysts": [],
         "catalyst_outcomes": []}
 
 
 def _result(key="test-thesis", title="Test Thesis"):
-    return {"key": key, "title": title, "meta": dict(META), "holdings": [],
-            "rendered_analysis": "(analysis)", "portfolio_text": "(portfolio)"}
+    return {"key": key, "title": title, "meta": dict(META),
+            "rendered_analysis": "(analysis)"}
 
 
 def _write_sidecar(reports_dir, report_date, record):
@@ -310,77 +285,65 @@ def _write_sidecar(reports_dir, report_date, record):
         json.dumps(payload), encoding="utf-8")
 
 
-def test_first_week_record_carries_benchmark_baseline(tmp_path, monkeypatch):
-    monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
-    enrichment = {tr.BENCHMARK_TICKER: {"price": 500.0, "low_52w": 400, "high_52w": 520}}
-    sections, records = tr.compute_and_render([_result()], enrichment, "2026-06-08")
-    rec = records[0]
-    assert rec["benchmark_ticker"] == tr.BENCHMARK_TICKER
-    assert rec["benchmark_price"] == 500.0
-    assert rec["benchmark_index"] == 100.0
-    assert rec["equity_index"] == 100.0
-    assert "First tracked week" in sections[0]
+def test_conviction_line_arrow_tracks_the_prior_week():
+    meta = {"conviction": 4, "conviction_note": "the note"}
+    assert tr.render_conviction_line(meta, 3) == "**Conviction 4/5 ↑** — the note"
+    assert tr.render_conviction_line(meta, 5) == "**Conviction 4/5 ↓** — the note"
+    assert tr.render_conviction_line(meta, 4) == "**Conviction 4/5 →** — the note"
+    # no prior week -> no arrow; no note -> no dangling dash
+    assert tr.render_conviction_line(meta, None) == "**Conviction 4/5** — the note"
+    assert tr.render_conviction_line({"conviction": 2}, None) == "**Conviction 2/5**"
+    assert tr.render_conviction_line({"conviction": None}, 3) == "**Conviction n/a**"
 
 
-def test_second_week_advances_equity_and_benchmark_in_lockstep(tmp_path, monkeypatch):
-    monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
-    _write_sidecar(tmp_path, "2026-06-08", {
-        "key": "test-thesis", "title": "Test Thesis", "inception_date": "2026-06-08",
-        "conviction": 3, "equity_index": 100.0,
-        "holdings": [_h("AAA", 100.0, 60.0), _h("BBB", 200.0, 40.0)],
-        "benchmark_ticker": tr.BENCHMARK_TICKER,
-        "benchmark_price": 500.0, "benchmark_index": 100.0,
-    })
-    enrichment = {
-        "AAA": {"price": 110.0, "low_52w": 90, "high_52w": 120},
-        "BBB": {"price": 190.0, "low_52w": 150, "high_52w": 250},
-        tr.BENCHMARK_TICKER: {"price": 510.0, "low_52w": 400, "high_52w": 520},
-    }
-    sections, records = tr.compute_and_render([_result()], enrichment, "2026-06-15")
-    rec = records[0]
-    assert rec["weekly_return"] == pytest.approx(0.04)
-    assert rec["equity_index"] == pytest.approx(104.0)
-    assert rec["benchmark_index"] == pytest.approx(102.0)  # 500 -> 510 = +2%
-    assert rec["benchmark_price"] == 510.0
-    assert f"vs {tr.BENCHMARK_TICKER} +2.0%" in sections[0]
+def test_next_catalyst_is_the_earliest_forward_one():
+    cats = [{"date": "2026-09-01", "what": "later"},
+            {"date": "2026-06-01", "what": "already past"},
+            {"date": "garbage", "what": "bad date"},
+            {"date": "2026-07-15", "what": "the next one"}]
+    assert tr.render_next_catalyst(cats, "2026-06-15") == \
+        "**Next catalyst:** 2026-07-15 — the next one"
+    assert tr.render_next_catalyst(cats, "2026-06-01").endswith("2026-06-01 — already past")
+    assert tr.render_next_catalyst([{"date": "2026-01-01", "what": "x"}], "2026-06-15") == ""
+    assert tr.render_next_catalyst([], "2026-06-15") == ""
 
 
-def test_prior_sidecar_without_benchmark_fields_degrades_gracefully(tmp_path, monkeypatch):
-    """A pre-benchmark sidecar (like the original 2026-06-08 one) must not break
-    the run: equity advances, benchmark index stays at par and re-baselines."""
+def test_section_puts_conviction_under_the_heading_and_next_catalyst_last(tmp_path, monkeypatch):
     monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
     _write_sidecar(tmp_path, "2026-06-08", {
         "key": "test-thesis", "title": "Test Thesis", "inception_date": "2026-06-08",
-        "conviction": 3, "equity_index": 100.0,
-        "holdings": [_h("AAA", 100.0, 100.0)],
-    })
-    enrichment = {
-        "AAA": {"price": 105.0, "low_52w": 90, "high_52w": 120},
-        tr.BENCHMARK_TICKER: {"price": 510.0, "low_52w": 400, "high_52w": 520},
-    }
-    sections, records = tr.compute_and_render([_result()], enrichment, "2026-06-15")
-    rec = records[0]
-    assert rec["equity_index"] == pytest.approx(105.0)
-    assert rec["benchmark_index"] == 100.0      # nothing to compare against yet
-    assert rec["benchmark_price"] == 510.0      # baseline set for next week
+        "conviction": 3})
+    r = _result()
+    r["meta"].update(conviction=4, conviction_note="getting stronger",
+                     catalysts=[{"date": "2026-07-15", "what": "earnings"},
+                                {"date": "2026-08-01", "what": "FDA"}])
+    sections, records = tr.compute_and_render([r], "2026-06-15")
+    lines = sections[0].split("\n\n")
+    assert lines[0] == "## Thesis: Test Thesis"
+    assert lines[1] == "**Conviction 4/5 ↑** — getting stronger"
+    assert lines[-1] == "**Next catalyst:** 2026-07-15 — earnings"
+    assert "(analysis)" in lines
+
+    # a first tracked week has no arrow, and no catalysts means no catalyst line
+    sections, _ = tr.compute_and_render([_result(key="other", title="Other")], "2026-06-15")
+    assert "**Conviction 3/5**" in sections[0] and "Next catalyst" not in sections[0]
 
 
-def test_missing_benchmark_price_still_renders(tmp_path, monkeypatch):
+def test_record_has_lifecycle_and_conviction_but_no_portfolio_fields(tmp_path, monkeypatch):
     monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
+    # a prior sidecar from before the portfolio machinery was removed still loads
     _write_sidecar(tmp_path, "2026-06-08", {
-        "key": "test-thesis", "title": "Test Thesis", "inception_date": "2026-06-08",
-        "conviction": 3, "equity_index": 100.0,
-        "holdings": [_h("AAA", 100.0, 100.0)],
-        "benchmark_ticker": tr.BENCHMARK_TICKER,
-        "benchmark_price": 500.0, "benchmark_index": 100.0,
-    })
-    enrichment = {"AAA": {"price": 105.0, "low_52w": 90, "high_52w": 120}}  # no SPY
-    sections, records = tr.compute_and_render([_result()], enrichment, "2026-06-15")
+        "key": "test-thesis", "title": "Test Thesis", "inception_date": "2026-05-11",
+        "conviction": 3, "equity_index": 118.0, "weekly_return": 0.02,
+        "holdings": [{"ticker": "AAA", "entry_price": 100.0}],
+        "benchmark_ticker": "SPY", "benchmark_price": 500.0, "benchmark_index": 105.0})
+    _, records = tr.compute_and_render([_result()], "2026-06-15")
     rec = records[0]
-    assert rec["equity_index"] == pytest.approx(105.0)
-    assert rec["benchmark_index"] == 100.0   # not advanced without a pairable return
-    assert rec["benchmark_price"] is None
-    assert "vs" not in sections[0].split("Thesis weekly return")[1].split("·")[0]
+    assert rec["inception_date"] == "2026-05-11" and rec["prior_report_date"] == "2026-06-08"
+    assert rec["conviction"] == 3 and rec["status"] == "active" and rec["mode"] == "standard"
+    for gone in ("holdings", "weekly_return", "equity_index", "benchmark_ticker",
+                 "benchmark_price", "benchmark_index"):
+        assert gone not in rec
 
 
 # ── catalysts: past-due detection, verdict parsing, calendar ────────────────
@@ -466,8 +429,7 @@ def test_compute_and_render_carries_outcomes_into_record_and_section(tmp_path, m
     result["meta"]["catalyst_outcomes"] = [
         {"date": "2026-06-10", "what": "an event", "outcome": "against", "note": "it missed"}]
     result["meta"]["catalysts"] = []
-    enrichment = {tr.BENCHMARK_TICKER: {"price": 500.0, "low_52w": 400, "high_52w": 520}}
-    sections, records = tr.compute_and_render([result], enrichment, "2026-06-15")
+    sections, records = tr.compute_and_render([result], "2026-06-15")
     assert records[0]["catalyst_outcomes"][0]["outcome"] == "against"
     assert "**Catalyst verdicts:**" in sections[0]
     assert "✗ an event" in sections[0]
@@ -483,123 +445,157 @@ def test_resolutions_dedup_keeps_latest_and_counts(tmp_path, monkeypatch):
     })
     current = [{
         "key": "test-thesis", "title": "Test Thesis", "conviction": 3,
-        "equity_index": 100.0,
         "catalyst_outcomes": [
             {"date": "2026-06-10", "what": "DEA hearing", "outcome": "for", "note": "confirmed"},
             {"date": "2026-06-12", "what": "earnings", "outcome": "against", "note": "missed"},
         ],
     }]
-    out = tr.render_calibration_section(current, "2026-06-22")
+    out = tr.render_catalyst_resolutions(current, "2026-06-22")
+    assert out.startswith("## Catalyst resolutions")
     assert "2 verdict(s): 1 for · 1 against · 0 mixed · 0 pending" in out
     assert "**50%** broke the thesis's way" in out
     # The deduped row shows the latest verdict, not the stale "pending".
     assert out.count("DEA hearing") == 1
 
 
-def test_resolutions_empty_message(tmp_path, monkeypatch):
+def test_resolutions_section_is_omitted_when_nothing_has_come_due(tmp_path, monkeypatch):
     monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
-    out = tr.render_calibration_section([], "2026-06-15")
-    assert "No flagged catalysts have come due yet" in out
+    assert tr.render_catalyst_resolutions([], "2026-06-15") is None
 
 
-# ── new-thesis scan suggestion ledger ───────────────────────────────────────
+# ── research suggestions ────────────────────────────────────────────────────
 
-SCAN_RESPONSE = """## Suggested new theses
+SCAN_RESPONSE = """## Research suggestions
 
 ### Thesis: Uranium supply deficit is underpriced
 
-**Rationale:** Some reasons.
+**Why you'd care:** You already track the AI power-demand story.
 
-**Why now:** A development.
+**Why now:** A major mine paused output this month.
 
-**Suggested tickers to research further:**
+````markdown
+## Thesis: Uranium supply deficit is underpriced
 
 ```yaml
-tickers_to_research: [CCJ, URA, lowercase_junk_that_is_too_long]
+id: uranium-deficit
+status: active
+version: 1
 ```
 
-### Thesis: Second idea with no valid block
+Utilities are under-contracted and spot is lagging term prices.
+````
 
-**Rationale:** More reasons.
+### Topic: Fusion pilot plant milestones
+
+**Why you'd care:** Pairs with the solid-state battery topic you follow.
+
+**Why now:** A pilot plant reported first plasma.
+
+```markdown
+## Topic: Fusion pilot plant milestones
+
+```yaml
+id: fusion-pilots
+status: active
+```
+
+Watch for peer-reviewed confinement results, not funding rounds.
+```
+
+### Thesis: Second idea
+**Why now:** More.
 """
 
 
-def test_parse_scan_suggestions_pairs_titles_with_tickers():
+def test_parse_scan_suggestions_mixed_kinds_with_nested_paste_blocks():
     suggestions = tr.parse_scan_suggestions(SCAN_RESPONSE)
-    assert len(suggestions) == 2
-    assert suggestions[0]["title"] == "Uranium supply deficit is underpriced"
-    assert suggestions[0]["tickers"] == ["CCJ", "URA"]
-    assert suggestions[1]["tickers"] == []
+    assert suggestions == [
+        {"title": "Uranium supply deficit is underpriced", "kind": "thesis"},
+        {"title": "Fusion pilot plant milestones", "kind": "topic"},
+        {"title": "Second idea", "kind": "thesis"},
+    ]   # the nested `## Thesis:` / yaml entries are not mistaken for suggestions
     assert tr.parse_scan_suggestions("no suggestions here") == []
 
 
-def test_build_suggestion_records_snapshots_only_priced():
-    enrichment = {"CCJ": {"price": 55.0, "low_52w": 35, "high_52w": 62},
-                  "URA": {"error": "no data"}}
+def test_build_suggestion_records_keep_kind_and_drop_prices():
     recs = tr.build_suggestion_records(
-        [{"title": "Uranium supply deficit", "tickers": ["CCJ", "URA"]}],
-        enrichment, "2026-06-15")
-    assert recs[0]["key"] == "uranium-supply-deficit"
-    assert recs[0]["prices"] == {"CCJ": 55.0}
-    assert recs[0]["tickers"] == ["CCJ", "URA"]
+        [{"title": "Uranium supply deficit", "kind": "thesis"},
+         {"title": "Fusion pilots", "kind": "topic"}], "2026-06-15")
+    assert recs == [
+        {"key": "uranium-supply-deficit", "title": "Uranium supply deficit",
+         "kind": "thesis", "date": "2026-06-15"},
+        {"key": "fusion-pilots", "title": "Fusion pilots", "kind": "topic",
+         "date": "2026-06-15"}]
+
+
+def test_render_suggestions_section_adds_a_missing_heading():
+    assert tr.render_suggestions_section("### Thesis: X").startswith("## Research suggestions\n\n### Thesis: X")
+    legacy = "## Suggested new theses\n\n### Thesis: X"
+    assert tr.render_suggestions_section(legacy) == legacy
 
 
 def test_load_scan_suggestions_dedups_and_orders(tmp_path, monkeypatch):
     monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
     (tmp_path / "2026-06-08_research.json").write_text(json.dumps({
         "theses": [], "scan_suggestions": [
+            # an old record still carrying the retired basket fields
             {"key": "idea-a", "title": "Idea A", "date": "2026-06-08",
              "tickers": ["AAA"], "prices": {"AAA": 100.0}}]}), encoding="utf-8")
     (tmp_path / "2026-06-15_research.json").write_text(json.dumps({
         "theses": [], "scan_suggestions": [
-            {"key": "idea-a", "title": "Idea A", "date": "2026-06-15",
-             "tickers": ["AAA"], "prices": {"AAA": 120.0}},   # re-suggested — ignored
-            {"key": "idea-b", "title": "Idea B", "date": "2026-06-15",
-             "tickers": ["BBB"], "prices": {"BBB": 50.0}}]}), encoding="utf-8")
+            {"key": "idea-a", "title": "Idea A", "date": "2026-06-15"},   # re-suggested — ignored
+            {"key": "idea-b", "title": "Idea B", "date": "2026-06-15", "kind": "topic"}]}),
+        encoding="utf-8")
 
     suggestions = tr.load_scan_suggestions("2026-06-22")
     assert [s["key"] for s in suggestions] == ["idea-a", "idea-b"]
-    assert suggestions[0]["prices"]["AAA"] == 100.0  # original snapshot kept
+    assert suggestions[0]["date"] == "2026-06-08"    # the original suggestion wins
     # before_date excludes same-day and later sidecars
     assert [s["key"] for s in tr.load_scan_suggestions("2026-06-15")] == ["idea-a"]
 
 
-def test_scan_prompt_feeds_back_prior_suggestions():
+THESES_IN = [{"title": "AI capex", "body": "Hyperscaler spending " + "x" * 400},
+             {"title": "Cannabis", "body": "Rescheduling."}]
+TOPICS_IN = [{"title": "Solid-state batteries", "body": "Follow pilot lines."}]
+
+
+def test_suggestions_prompt_carries_theses_topics_and_the_new_format():
+    prompt = tr.build_suggestions_prompt("pre", THESES_IN, TOPICS_IN, allow_web=True)
+    assert "- AI capex — Hyperscaler spending" in prompt
+    assert "x" * 400 not in prompt and "…" in prompt           # bodies trimmed to a snippet
+    assert "- Solid-state batteries — Follow pilot lines." in prompt
+    assert "## Research suggestions" in prompt
+    assert "### Thesis: " in prompt and "### Topic: " in prompt
+    assert "**Why you'd care:**" in prompt and "**Why now:**" in prompt
+    assert "````markdown" in prompt and "version: 1" in prompt
+    assert "science, policy, technology" in prompt and "local real estate" in prompt
+    assert "tickers_to_research" not in prompt
+    assert "WebSearch is disabled" in tr.build_suggestions_prompt("", [], [], allow_web=False)
+
+
+def test_suggestions_prompt_feeds_back_prior_suggestions():
     prior = [{"date": "2026-06-08", "title": "Idea A"}]
-    with_prior = tr.build_new_thesis_prompt("", ["Held thesis"], allow_web=False,
-                                            prior_suggestions=prior)
-    without = tr.build_new_thesis_prompt("", ["Held thesis"], allow_web=False)
+    with_prior = tr.build_suggestions_prompt("", THESES_IN, TOPICS_IN, allow_web=False,
+                                             prior_suggestions=prior)
+    without = tr.build_suggestions_prompt("", THESES_IN, TOPICS_IN, allow_web=False)
     assert "2026-06-08: Idea A" in with_prior
-    assert "PREVIOUS SCANS" in with_prior
-    assert "PREVIOUS SCANS" not in without
+    assert "PREVIOUS SUGGESTION PASSES" in with_prior
+    assert "PREVIOUS SUGGESTION PASSES" not in without
 
 
-def test_track_record_basket_math(tmp_path, monkeypatch):
-    monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
-    suggestions = [
-        {"key": "idea-a", "title": "Idea A", "date": "2026-06-08",
-         "tickers": ["AAA", "BBB", "CCC"],
-         "prices": {"AAA": 100.0, "BBB": 200.0}},  # CCC never priced
-        {"key": "idea-b", "title": "Idea B", "date": "2026-06-01",
-         "tickers": ["DDD"], "prices": {}},
-    ]
-    enrichment = {"AAA": {"price": 110.0, "low_52w": 90, "high_52w": 120},
-                  "BBB": {"price": 210.0, "low_52w": 150, "high_52w": 250}}
-    out = tr.render_calibration_section([], "2026-06-15", suggestions, enrichment)
-    assert "### New-thesis scan track record" in out
-    # (+10% + +5%) / 2 = +7.5%, over 2 of 3 suggested tickers
-    assert "| 2026-06-08 | Idea A | +7.5% | 2/3 |" in out
-    assert "| 2026-06-01 | Idea B | — | 0/1 |" in out
-    # newest suggestion listed first
-    assert out.index("Idea A") < out.index("Idea B")
+def test_suggestions_prompt_lists_retired_theses_with_a_reopen_condition():
+    retired = [{"title": "Old Idea", "retired_on": "2026-06-29", "retired_note": "Closed."}]
+    prompt = tr.build_suggestions_prompt("p", THESES_IN, TOPICS_IN, allow_web=False,
+                                         retired_theses=retired)
+    assert "PREVIOUSLY HELD AND RETIRED" in prompt
+    assert "Old Idea (retired 2026-06-29) — Closed." in prompt
+    assert "unless something material has changed" in prompt
+    # retired theses are not tracked theses — they must not land in the do-not-suggest list
+    tracked = prompt.split("THESES THEY ARE ALREADY TRACKING")[1].split("PREVIOUSLY HELD")[0]
+    assert "Old Idea" not in tracked
 
-
-def test_track_record_empty_and_omitted(tmp_path, monkeypatch):
-    monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
-    with_empty = tr.render_calibration_section([], "2026-06-15", [], {})
-    assert "No prior scan suggestions tracked yet" in with_empty
-    without = tr.render_calibration_section([], "2026-06-15")
-    assert "scan track record" not in without
+    assert "PREVIOUSLY HELD AND RETIRED" not in tr.build_suggestions_prompt(
+        "p", THESES_IN, TOPICS_IN, allow_web=False)
 
 
 # ── Obsidian delivery ───────────────────────────────────────────────────────
@@ -625,35 +621,12 @@ def test_deliver_to_obsidian_disabled_or_missing_vault(tmp_path, monkeypatch):
     assert not ghost.exists()
 
 
-# ── ledger rendering ────────────────────────────────────────────────────────
-
-def test_ledger_includes_vs_benchmark_column(tmp_path, monkeypatch):
-    monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
-    current = [{
-        "key": "test-thesis", "title": "Test Thesis", "conviction": 3,
-        "weekly_return": 0.04, "equity_index": 104.0,
-        "benchmark_ticker": tr.BENCHMARK_TICKER, "benchmark_index": 102.0,
-    }]
-    out = tr.render_calibration_section(current, "2026-06-15")
-    assert f"vs {tr.BENCHMARK_TICKER}" in out
-    assert "+2.0 pp" in out
-
-
 # ── thesis identity: control block, aliases, lifecycle fields ───────────────
 
 def _thesis_file(tmp_path, body):
     f = tmp_path / "theses.md"
     f.write_text("Strategy preamble.\n\n" + body, encoding="utf-8")
     return f
-
-
-def _ledger_rows(section):
-    """Data rows of the '### Ledger (latest per thesis)' table only."""
-    body = section.split("### Ledger (latest per thesis)")[1]
-    body = body.split("### Conviction calibration")[0]
-    return [l for l in body.splitlines()
-            if l.startswith("|") and not l.startswith("| Thesis |")
-            and not set(l) <= set("-:| ")]
 
 
 def test_parse_theses_without_control_block_keeps_old_behaviour(tmp_path):
@@ -737,13 +710,13 @@ def test_build_alias_map_points_every_key_at_the_canonical_id():
 def test_load_prior_state_finds_history_under_an_alias(tmp_path, monkeypatch):
     monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
     _write_sidecar(tmp_path, "2026-06-08", {
-        "key": "old-title-slug", "title": "Old Title", "equity_index": 118.0,
+        "key": "old-title-slug", "title": "Old Title",
         "conviction": 4, "inception_date": "2026-05-11"})
     thesis = {"id": "new-id", "aliases": ["old-title-slug"], "title": "New Title"}
 
     got = tr.load_prior_state(tr.resolve_keys(thesis), "2026-06-15")
     assert got is not None and got[0] == "2026-06-08"
-    assert got[1]["equity_index"] == 118.0 and got[1]["inception_date"] == "2026-05-11"
+    assert got[1]["conviction"] == 4 and got[1]["inception_date"] == "2026-05-11"
     # the new id on its own has no history yet — the alias is what carries it
     assert tr.load_prior_state(["new-id"], "2026-06-15") is None
 
@@ -751,29 +724,11 @@ def test_load_prior_state_finds_history_under_an_alias(tmp_path, monkeypatch):
 def test_load_prior_state_prefers_id_over_alias_and_accepts_a_bare_string(tmp_path, monkeypatch):
     monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
     (tmp_path / "2026-06-08_research.json").write_text(json.dumps({"theses": [
-        {"key": "old-slug", "title": "Old", "equity_index": 90.0},
-        {"key": "new-id", "title": "New", "equity_index": 110.0}]}), encoding="utf-8")
+        {"key": "old-slug", "title": "Old", "conviction": 2},
+        {"key": "new-id", "title": "New", "conviction": 5}]}), encoding="utf-8")
 
-    assert tr.load_prior_state(["new-id", "old-slug"], "2026-06-15")[1]["equity_index"] == 110.0
-    assert tr.load_prior_state("old-slug", "2026-06-15")[1]["equity_index"] == 90.0
-
-
-def test_ledger_merges_a_renamed_thesis_into_one_row(tmp_path, monkeypatch):
-    monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
-    _write_sidecar(tmp_path, "2026-06-08", {
-        "key": "old-slug", "title": "Old Framing", "conviction": 4,
-        "weekly_return": 0.02, "equity_index": 102.0, "benchmark_index": 101.0})
-    current = [{"key": "new-id", "title": "New Framing", "conviction": 3,
-                "weekly_return": 0.01, "equity_index": 103.0, "benchmark_index": 101.5}]
-    theses = [{"id": "new-id", "aliases": ["old-slug"], "title": "New Framing"}]
-
-    merged = tr.render_calibration_section(current, "2026-06-15",
-                                           alias_map=tr.build_alias_map(theses))
-    rows = _ledger_rows(merged)
-    assert len(rows) == 1 and "New Framing" in rows[0]
-
-    # without the alias map the abandoned key orphans into its own frozen row
-    assert len(_ledger_rows(tr.render_calibration_section(current, "2026-06-15"))) == 2
+    assert tr.load_prior_state(["new-id", "old-slug"], "2026-06-15")[1]["conviction"] == 5
+    assert tr.load_prior_state("old-slug", "2026-06-15")[1]["conviction"] == 2
 
 
 def test_unit_thesis_falls_back_for_a_pre_schema_manifest():
@@ -802,33 +757,28 @@ def test_create_manifest_carries_thesis_identity(tmp_path):
     assert tr.resolve_keys(t) == ["stable-id", "older-slug"]
 
 
-def test_compute_and_render_continues_the_equity_index_through_a_rename(tmp_path, monkeypatch):
-    """The performance math does its own prior-state lookup — if it ignored the
-    alias keys, renaming a thesis would silently restart its equity index at 100
-    and reset inception to today, which is the whole thing aliases exist to stop."""
+def test_compute_and_render_continues_history_through_a_rename(tmp_path, monkeypatch):
+    """compute_and_render does its own prior-state lookup — if it ignored the alias
+    keys, renaming a thesis would silently reset its inception and drop the
+    conviction arrow, which is the whole thing aliases exist to stop."""
     monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
     _write_sidecar(tmp_path, "2026-06-08", {
         "key": "old-slug", "title": "Old Framing", "inception_date": "2026-05-11",
-        "conviction": 4, "equity_index": 118.0, "benchmark_index": 105.0,
-        "benchmark_ticker": tr.BENCHMARK_TICKER, "benchmark_price": 400.0,
-        "holdings": [_h("AAA", 100.0, 100.0)]})
-    enrichment = {"AAA": {"price": 110.0, "low_52w": 50, "high_52w": 150},
-                  tr.BENCHMARK_TICKER: {"price": 420.0, "low_52w": 300, "high_52w": 500}}
+        "conviction": 2})
 
     renamed = {**_result(key="new-id", title="New Framing"),
                "keys": ["new-id", "old-slug"]}
-    _, records = tr.compute_and_render([renamed], enrichment, "2026-06-15")
+    sections, records = tr.compute_and_render([renamed], "2026-06-15")
     rec = records[0]
     assert rec["prior_report_date"] == "2026-06-08"
     assert rec["inception_date"] == "2026-05-11"            # carried, not restarted
-    assert rec["weekly_return"] == pytest.approx(0.10)
-    assert rec["equity_index"] == pytest.approx(129.8)      # 118.0 * 1.10
+    assert "**Conviction 3/5 ↑**" in sections[0]            # arrow read from the old key
 
     # the same result without alias keys is a fresh thesis — the bug this guards
-    _, plain = tr.compute_and_render([_result(key="new-id", title="New Framing")],
-                                     enrichment, "2026-06-15")
-    assert plain[0]["equity_index"] == 100.0
+    sections, plain = tr.compute_and_render([_result(key="new-id", title="New Framing")],
+                                            "2026-06-15")
     assert plain[0]["inception_date"] == "2026-06-15"
+    assert "↑" not in sections[0]
 
 
 # ── amendments: detection, framing, versioned track record ─────────────────
@@ -865,12 +815,14 @@ def test_amendments_since_falls_back_when_the_log_is_untagged():
 
 
 def test_prior_context_reframes_the_prompt_when_amended():
-    rec = {"conviction": 3, "conviction_note": "held", "catalysts": [], "holdings": []}
+    rec = {"conviction": 3, "conviction_note": "held", "catalysts": [],
+           "holdings": [{"ticker": "AAA", "entry_price": 100.0}]}   # old sidecar field
     amendment = {"from": 1, "to": 2,
                  "entries": [{"date": "2026-08-31", "version": 2, "text": "Rotated."}]}
 
     plain = tr.build_prior_context("2026-08-24", rec, "2026-08-31")
     assert "AMENDED SINCE THAT TAKE" not in plain
+    assert "holdings" not in plain and "AAA" not in plain       # no mock-portfolio line
 
     framed = tr.build_prior_context("2026-08-24", rec, "2026-08-31", amendment)
     assert "AMENDED SINCE THAT TAKE (v1 -> v2)" in framed
@@ -886,47 +838,35 @@ def test_render_amendment_banner():
     assert "> 2026-08-31: Rotated." in banner
 
 
-def test_conviction_line_flags_an_amended_framing():
-    meta = {"conviction": 4, "conviction_note": "n"}
-    assert "under an amended framing" not in tr.render_conviction_line(meta, 3)
-    amended = tr.render_conviction_line(meta, 3, amended=True)
-    assert "↑ from 3 last week, under an amended framing" in amended
-    # nothing to compare against on a first read
-    assert tr.render_conviction_line(meta, None, amended=True).count("first read") == 1
-
-
 def test_compute_and_render_stamps_a_new_chapter_on_reframe(tmp_path, monkeypatch):
     monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
     _write_sidecar(tmp_path, "2026-06-08", {
         "key": "t", "title": "T", "inception_date": "2026-05-11", "conviction": 3,
-        "equity_index": 118.0, "version": 1, "version_started": "2026-05-11",
-        "holdings": [_h("AAA", 100.0, 100.0)]})
-    enrichment = {"AAA": {"price": 110.0, "low_52w": 50, "high_52w": 150},
-                  tr.BENCHMARK_TICKER: {"price": 420.0, "low_52w": 300, "high_52w": 500}}
+        "version": 1, "version_started": "2026-05-11"})
 
     reframed = {**_result(key="t", title="T"), "version": 2,
                 "amendments": [{"date": "2026-06-15", "version": 2, "text": "Rotated."}]}
-    sections, records = tr.compute_and_render([reframed], enrichment, "2026-06-15")
+    sections, records = tr.compute_and_render([reframed], "2026-06-15")
     rec = records[0]
     assert rec["version"] == 2
     assert rec["version_started"] == "2026-06-15"       # the new chapter starts now
     assert rec["inception_date"] == "2026-05-11"        # the record itself continues
-    assert rec["equity_index"] == pytest.approx(129.8)  # index keeps compounding
     assert "⚑ Amended (v1 → v2)" in sections[0]
     assert "Rotated." in sections[0]
+    # the conviction line stays directly under the heading, ahead of the banner
+    assert sections[0].index("**Conviction") < sections[0].index("Amended")
 
     # an untouched thesis keeps its chapter stamp and shows no banner
     same = {**_result(key="t", title="T"), "version": 1}
-    sections, records = tr.compute_and_render([same], enrichment, "2026-06-15")
+    sections, records = tr.compute_and_render([same], "2026-06-15")
     assert records[0]["version_started"] == "2026-05-11"
     assert "Amended" not in sections[0]
 
 
 def test_first_tracked_week_starts_a_chapter_without_a_banner(tmp_path, monkeypatch):
     monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
-    enrichment = {tr.BENCHMARK_TICKER: {"price": 500.0, "low_52w": 400, "high_52w": 520}}
     sections, records = tr.compute_and_render(
-        [{**_result(), "version": 3, "status": "watch"}], enrichment, "2026-06-08")
+        [{**_result(), "version": 3, "status": "watch"}], "2026-06-08")
     assert records[0]["version"] == 3
     assert records[0]["version_started"] == "2026-06-08"
     assert records[0]["status"] == "watch"
@@ -939,91 +879,26 @@ def test_resolutions_relabel_to_the_current_title_after_a_rename(tmp_path, monke
         "key": "old-slug", "title": "Old Framing", "conviction": 3,
         "catalyst_outcomes": [{"date": "2026-06-01", "what": "The event",
                                "outcome": "for", "note": "Resolved."}]})
-    current = [{"key": "new-id", "title": "New Framing", "conviction": 3,
-                "weekly_return": 0.01, "equity_index": 101.0}]
+    current = [{"key": "new-id", "title": "New Framing", "conviction": 3}]
 
-    section = tr.render_calibration_section(
+    section = tr.render_catalyst_resolutions(
         current, "2026-06-15",
         alias_map=tr.build_alias_map([{"id": "new-id", "aliases": ["old-slug"]}]))
     row = [l for l in section.splitlines() if l.startswith("| 2026-06-01 |")][0]
     assert "New Framing" in row and "Old Framing" not in row
 
 
-# ── lifecycle: watch, retire, and the entry-price roll ─────────────────────
+# ── lifecycle: watch and retire ─────────────────────────────────────────────
 
-def _px(**prices):
-    """Enrichment for the given tickers. Note _is_priced rejects on the mere
-    PRESENCE of an 'error' key, so priced entries must not carry one."""
-    return {t: {"price": p, "low_52w": 1.0, "high_52w": 9999.0}
-            for t, p in prices.items()}
-
-
-def test_roll_holdings_rebases_entries_and_remembers_the_original():
-    rolled = tr.roll_holdings([_h("AAA", 100.0, 60.0), _h("BBB", 200.0, 40.0)],
-                              _px(AAA=110.0, BBB=180.0))
-    assert [h["entry_price"] for h in rolled] == [110.0, 180.0]
-    assert [h["original_entry"] for h in rolled] == [100.0, 200.0]
-    assert [h["weight_pct"] for h in rolled] == [60.0, 40.0]
-
-    # rolling twice keeps the FIRST basis as the original
-    again = tr.roll_holdings(rolled, _px(AAA=120.0, BBB=170.0))
-    assert [h["original_entry"] for h in again] == [100.0, 200.0]
-
-
-def test_roll_holdings_leaves_options_and_unpriceable_legs_alone():
-    legs = [_h("OPT", None, 10.0, is_option=True), _h("GONE", 50.0, 20.0)]
-    rolled = tr.roll_holdings(legs, _px(AAA=1.0))       # neither is priceable
-    assert rolled[0]["entry_price"] is None
-    assert rolled[1]["entry_price"] == 50.0             # nothing to re-base against
-    assert "original_entry" not in rolled[1]
-
-
-def test_a_watched_thesis_carries_its_book_without_recompounding(tmp_path, monkeypatch):
-    """The bug this guards: a dormant thesis is never re-sized, so if its entry
-    prices are not re-based each week its 'weekly' return is measured from the
-    original entry every time and the same move compounds into the equity index
-    week after week."""
+def test_watch_section_carries_a_badge(tmp_path, monkeypatch):
     monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
-
-    def week(date_s, price, carry, holdings=None):
-        r = {**_result(key="t", title="T"), "status": "watch" if carry else "active",
-             "carry_holdings": carry, "holdings": holdings or []}
-        sections, records = tr.compute_and_render(
-            [r], _px(AAA=price, **{tr.BENCHMARK_TICKER: 500.0}), date_s)
-        (tmp_path / f"{date_s}_research.json").write_text(
-            json.dumps({"theses": records}), encoding="utf-8")
-        return sections[0], records[0]
-
-    week("2026-06-01", 100.0, False, [_h("AAA", 100.0, 100.0)])   # active, built at 100
-    _, r2 = week("2026-06-08", 110.0, True)                       # +10% week
-    _, r3 = week("2026-06-15", 110.0, True)                       # flat week
-    _, r4 = week("2026-06-22", 99.0, True)                        # -10% week
-
-    assert r2["equity_index"] == pytest.approx(110.0)
-    assert r2["holdings"][0]["entry_price"] == 110.0    # re-based
-    assert r2["holdings"][0]["original_entry"] == 100.0
-
-    assert r3["weekly_return"] == pytest.approx(0.0)    # not +10% all over again
-    assert r3["equity_index"] == pytest.approx(110.0)   # would be 121.0 unrolled
-    assert r4["equity_index"] == pytest.approx(99.0)    # tracks AAA exactly
-
-
-def test_watch_section_carries_a_badge_and_a_carried_note(tmp_path, monkeypatch):
-    monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
-    _write_sidecar(tmp_path, "2026-06-08", {
-        "key": "t", "title": "T", "inception_date": "2026-06-08", "conviction": 3,
-        "equity_index": 100.0, "holdings": [_h("AAA", 100.0, 100.0)]})
-    r = {**_result(key="t", title="T"), "status": "watch", "carry_holdings": True}
-    sections, _ = tr.compute_and_render(
-        [r], _px(AAA=110.0, **{tr.BENCHMARK_TICKER: 500.0}), "2026-06-15")
-
+    r = {**_result(key="t", title="T"), "status": "watch"}
+    sections, _ = tr.compute_and_render([r], "2026-06-15")
     assert "◔ **Watch**" in sections[0]
-    assert "not re-sized" in sections[0]
-    # an active thesis shows neither
-    plain, _ = tr.compute_and_render(
-        [_result(key="t", title="T")],
-        _px(AAA=110.0, **{tr.BENCHMARK_TICKER: 500.0}), "2026-06-15")
-    assert "Watch" not in plain[0] and "carried unchanged" not in plain[0]
+    assert "portfolio" not in sections[0].lower() and "re-sized" not in sections[0]
+    # an active thesis shows no badge
+    plain, _ = tr.compute_and_render([_result(key="t", title="T")], "2026-06-15")
+    assert "Watch" not in plain[0]
 
 
 def test_create_manifest_skips_retired_and_marks_watch_units(tmp_path):
@@ -1042,47 +917,6 @@ def test_create_manifest_skips_retired_and_marks_watch_units(tmp_path):
     assert m["retired"][0]["retired_note"] == "Closed."
 
 
-def test_retired_thesis_moves_from_the_live_ledger_to_a_closed_table(tmp_path, monkeypatch):
-    monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
-    _write_sidecar(tmp_path, "2026-06-08", {
-        "key": "old", "title": "Old Idea", "conviction": 2, "weekly_return": 0.01,
-        "equity_index": 112.0, "benchmark_index": 104.0})
-    retired = [{"id": "old", "title": "Old Idea", "retired_on": "2026-06-29",
-                "retired_note": "The mispricing closed."}]
-
-    section = tr.render_calibration_section([], "2026-06-29", retired=retired)
-    live = section.split("### Ledger")[1].split("###")[0]
-    assert "Old Idea" not in live
-    assert "### Closed theses" in section
-
-    closed = section.split("### Closed theses")[1].split("###")[0]
-    assert "Old Idea" in closed and "2026-06-29" in closed
-    assert "+12.0%" in closed and "+8.0 pp" in closed      # final numbers kept
-    assert "The mispricing closed." in closed
-
-
-def test_retired_thesis_that_was_never_tracked_still_closes_cleanly(tmp_path, monkeypatch):
-    monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
-    section = tr.render_calibration_section(
-        [], "2026-06-29",
-        retired=[{"id": "never", "title": "Never Tracked", "retired_on": "2026-06-29"}])
-    closed = section.split("### Closed theses")[1]
-    assert "Never Tracked" in closed and "| — | — |" in closed
-
-
-def test_ledger_reports_thesis_status(tmp_path, monkeypatch):
-    monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
-    section = tr.render_calibration_section(
-        [{"key": "a", "title": "A", "status": "watch", "conviction": 2,
-          "weekly_return": 0.0, "equity_index": 100.0},
-         {"key": "b", "title": "B", "conviction": 4,
-          "weekly_return": 0.0, "equity_index": 100.0}], "2026-06-29")
-    assert "| Thesis | Status | Conviction |" in section
-    rows = _ledger_rows(section)
-    assert any(r.startswith("| A | watch |") for r in rows)
-    assert any(r.startswith("| B | active |") for r in rows)   # default
-
-
 def test_watch_prompt_forbids_new_names_and_allows_retirement():
     prompt = tr.build_watch_prompt("preamble", {"title": "T", "body": "B"},
                                    allow_web=False)
@@ -1098,22 +932,6 @@ def test_watch_prompt_forbids_new_names_and_allows_retirement():
     assert "catalyst_outcomes" in with_due and "for | against | mixed | pending" in with_due
 
 
-def test_scan_prompt_lists_retired_theses_with_a_reopen_condition():
-    retired = [{"title": "Old Idea", "retired_on": "2026-06-29",
-                "retired_note": "Closed."}]
-    prompt = tr.build_new_thesis_prompt("p", ["Live one"], allow_web=False,
-                                        retired_theses=retired)
-    assert "PREVIOUSLY HELD AND RETIRED" in prompt
-    assert "Old Idea (retired 2026-06-29) — Closed." in prompt
-    assert "unless something material has changed" in prompt
-    # retired theses are not held theses — they must not land in the do-not-suggest list
-    held = prompt.split("THESES THEY ALREADY HOLD")[1].split("THESES THEY PREVIOUSLY")[0]
-    assert "Old Idea" not in held
-
-    assert "PREVIOUSLY HELD AND RETIRED" not in tr.build_new_thesis_prompt(
-        "p", ["Live one"], allow_web=False)
-
-
 # ── residual mode ──────────────────────────────────────────────────────────
 
 def test_residual_mode_rewrites_the_job_and_names_the_spent():
@@ -1127,7 +945,7 @@ def test_residual_mode_rewrites_the_job_and_names_the_spent():
     assert "why it has not moved yet" in prompt
     assert "if the residual is empty, say that plainly" in prompt
     # it augments the normal pass rather than replacing it
-    assert "### Steel man" in prompt and "### Stocks" in prompt
+    assert "### For" in prompt and "### Stocks" in prompt
 
 
 def test_standard_mode_carries_no_residual_block():
@@ -1163,19 +981,44 @@ def test_warn_spent_suggestions_logs_only_a_real_reappearance(capsys):
 
 def test_residual_section_carries_a_badge(tmp_path, monkeypatch):
     monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
-    enrichment = _px(**{tr.BENCHMARK_TICKER: 500.0})
 
     sections, records = tr.compute_and_render(
-        [{**_result(), "mode": "residual"}], enrichment, "2026-06-08")
+        [{**_result(), "mode": "residual"}], "2026-06-08")
     assert "⌕ **Residual**" in sections[0]
     assert records[0]["mode"] == "residual"
 
-    plain, plain_recs = tr.compute_and_render([_result()], enrichment, "2026-06-08")
+    plain, plain_recs = tr.compute_and_render([_result()], "2026-06-08")
     assert "Residual" not in plain[0]
     assert plain_recs[0]["mode"] == "standard"
 
     # watch wins the badge slot — a watched thesis suggests nothing either way
     watched, _ = tr.compute_and_render(
-        [{**_result(), "mode": "residual", "status": "watch", "carry_holdings": True}],
-        enrichment, "2026-06-08")
+        [{**_result(), "mode": "residual", "status": "watch"}], "2026-06-08")
     assert "◔ **Watch**" in watched[0] and "Residual" not in watched[0]
+
+
+# ── analysis prompt: the slim format ───────────────────────────────────────
+
+def test_analysis_prompt_asks_for_the_slim_format():
+    prompt = tr.build_analysis_prompt("pre", {"title": "T", "body": "B"}, allow_web=False)
+    order = [prompt.index(h) for h in ("### For", "### Against", "### Indexes",
+                                       "### Stocks", "### Notes")]
+    assert order == sorted(order)
+    assert "Steel man" not in prompt and "Devil" not in prompt
+    assert "1-2 bullets, each at most 30 words" in prompt
+    assert "give one bullet" in prompt
+    assert "1-3 total" in prompt and "2-5 total" in prompt
+    assert "at most 15 words each" in prompt and "`**TICKER**: reason.`" in prompt
+    assert "### Since last week" not in prompt            # only with prior context
+    assert "Do NOT output any portfolio, position sizing, scenario or trigger content" in prompt
+    assert "second pass" not in prompt
+    # the machine-parsed pieces are unchanged
+    assert "upside: [TICKER1, TICKER2]" in prompt and "downside: [TICKER3]" in prompt
+    assert "conviction: 3" in prompt and "conviction_note" in prompt
+
+
+def test_analysis_prompt_since_last_week_is_short_and_only_with_prior_context():
+    prompt = tr.build_analysis_prompt("", {"title": "T", "body": "B"}, allow_web=False,
+                                      prior_context="CONTINUITY — prior take")
+    assert prompt.index("### Since last week") < prompt.index("### For")
+    assert "2-3 bullets, numbers and dates only" in prompt

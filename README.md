@@ -1,61 +1,54 @@
 # Market Research Agent
 
-A weekly research report: thesis-driven market research plus **research topics** — non-investment subjects you keep an eye on, each getting a terse weekly "what changed" update with sources. You write down what you think the market is mispricing; the agent steel-mans and devil's-advocates each thesis, suggests indexes and stocks with potential upside/downside if your thesis is right, enriches every ticker with live price + 52-week range context, builds a balanced hypothetical mock portfolio expressing the thesis, and proposes one or two new theses worth considering.
+A weekly research report: thesis-driven market research plus **research topics** — non-investment subjects you keep an eye on, each getting a terse weekly "what changed" update with sources. You write down what you think the market is mispricing; the agent gives each thesis a short for / against read and a **Names to watch** table of the indexes and stocks that would move if you're right (with live price and one-week change), and closes with a few **research suggestions** — developments in the world you aren't tracking yet, each with a ready-to-paste `theses.md` entry.
 
-It runs weekly, tracks how your conviction in each thesis evolves, and backtests its own hypothetical mock portfolios over time.
+It runs weekly and tracks how your conviction in each thesis evolves.
 
-It is **not** a portfolio tracker — it never sees your real positions. Inputs are beliefs about the market; outputs are research notes.
-
-> **Mock portfolios are hypothetical and educational — not financial advice.** Each thesis gets an illustrative ~$5,000 allocation (core / speculative / hedge / optional options overlay) with a scenario matrix and trigger logic, purely as a sizing-and-thinking exercise. Do your own diligence. Change the size by editing `MOCK_PORTFOLIO_USD` in `thesis_research.py`.
+It is a **research agent, not a trading agent** — it never sees your real positions, and it builds no portfolios, sizing, scenarios or trade triggers. Inputs are beliefs about the market; outputs are research notes. Do your own diligence.
 
 ## How it works
 
-1. You maintain `theses.md`, a plain Markdown file with one `## Thesis: …` block per belief.
-2. For each thesis the script makes **two** Claude Code CLI (`claude -p`) calls. The first **analysis** pass (WebSearch on) returns the steel man, devil's advocate, and suggested indexes/stocks. Those tickers are then priced (step 3) and fed into a second **portfolio** pass that sizes a mock ~$5,000 portfolio against the *live* prices — with real per-share prices and share counts — plus a scenario matrix and trigger logic.
-3. Tickers the model returns are deduplicated and enriched with live price + 52-week high/low via Alpaca (with yfinance fallback).
-4. A consolidated Markdown report (`# Weekly Research — {date}`) is saved to `reports/{date}_research.md`. If you've defined research topics (see below), a **Research Updates** section comes first.
+1. You maintain `theses.md`, a plain Markdown file with one `## Thesis: …` block per belief (and `## Topic: …` blocks for subjects you just want to follow).
+2. For each thesis the script makes **one** Claude Code CLI (`claude -p`) call (WebSearch on). It returns a short **For** and **Against** (1–2 bullets each, ≤30 words), the indexes and stocks with upside/downside if the thesis plays out, and a one-line reason per ticker.
+3. Tickers the model returns are deduplicated and priced via Alpaca (with yfinance fallback), including a one-week change.
+4. A consolidated Markdown report (`# Weekly Research — {date}`) is saved to `reports/{date}_research.md`.
 
-> Why two passes: enrichment can only happen *after* the model names its tickers, so a single call would have to size the portfolio without knowing any prices. The second pass closes that gap so dollar allocations and share counts are grounded in real quotes.
+What each report section looks like:
 
-## Week-over-week tracking & backtest ledger
+- **Research Updates** (first, if you follow topics) and the **Catalyst Calendar**.
+- **`## Thesis: …`** per thesis: a one-line `**Conviction 4/5 ↑** — note` directly under the heading (arrow vs last week), then *Since last week* (when there is history), *For*, *Against*, a single **Names to watch** table (`Ticker | Side | Price | 1w | Why`, indexes first), and a closing `**Next catalyst:** YYYY-MM-DD — what`.
+- **Research suggestions**: 2–3 developments adjacent to what you track, each labeled *Thesis* (has a market angle) or *Topic* (worth following, no trade), with "why you'd care", "why now" and a fenced, ready-to-paste `theses.md` entry. Past suggestions are fed back so it stops re-pitching ideas you passed on.
+- **Catalyst resolutions** (last, once any flagged catalyst has come due).
+
+## Week-over-week tracking
 
 Every report also writes a structured **history sidecar** next to it
 (`reports/{date}_research.json`) capturing, per thesis: a conviction score (1–5) +
-direction, the catalyst dates flagged, the mock-portfolio holdings with entry prices,
-the realized return of the *prior* week's portfolio, and a running equity index. This
-turns each weekly report from a standalone essay into a continuous record:
+direction, the catalyst dates flagged, structured verdicts on catalysts that came
+due, and lifecycle fields (version, inception). It also records the research
+suggestions offered. Older sidecars that still carry mock-portfolio fields are read
+without complaint; those fields are ignored.
 
 - **Continuity.** When a prior sidecar exists for a thesis, last week's take is threaded
   into the analysis prompt, so the report opens with a **"Since last week"** section —
   what changed, whether the catalysts you flagged actually fired, and whether price
-  action confirmed or contradicted the thesis — plus a conviction line showing the move
-  (e.g. `Conviction: 3/5 (↓ from 4 last week)`).
-- **Performance.** A per-thesis **Portfolio performance** block marks last week's mock
-  portfolio to current prices (week-over-week return) and tracks a since-inception equity
-  curve — both shown against SPY over the same period, so "+2%" reads differently in a
-  +5% tape than a -3% one. Options overlays and any ticker with no current price are
-  excluded and noted. (Change the benchmark by editing `BENCHMARK_TICKER`.)
-- **Calibration.** A book-level **Conviction Calibration & Ledger** section summarizes
-  every thesis and, once enough history accrues, reports whether higher-conviction weeks
-  were actually followed by better subsequent returns.
+  action confirmed or contradicted the thesis — and the conviction line shows the move
+  with an arrow.
 - **Catalyst calendar.** Each report opens with a forward-looking timeline aggregating
   every thesis's flagged catalysts — what fires next, when, and for which thesis.
 - **Catalyst resolutions.** When a flagged catalyst's date passes, the next analysis pass
   must return a structured verdict (`for | against | mixed | pending`) on what actually
-  happened. Verdicts surface as a per-thesis scorecard line and accrue into a book-level
-  hit-rate ("how often do the catalysts I flag break my way") — an event-level
-  calibration that's far less noisy than weekly price returns.
-- **Scan accountability.** Every idea the weekly new-thesis scan proposes is recorded in
-  the sidecar with its suggested tickers priced at suggestion time. Past suggestions are
-  fed back into the scan prompt (so it stops re-pitching ideas you passed on), and each
-  suggestion's equal-weight ticker basket is marked to market weekly in a **scan track
-  record** table — over time you learn how seriously to take the scanner.
+  happened. Verdicts surface as a per-thesis scorecard line and accrue into a closing
+  **Catalyst resolutions** table with a hit-rate ("how often do the catalysts I flag
+  break my way").
+- **Suggestion dedup.** Every research suggestion is recorded in the sidecar and fed
+  back into the next suggestions prompt.
 
 Theses are matched across weeks by their normalized title, so **substantially renaming a
-thesis resets its history** (it's treated as new). This adds no extra Claude calls — the
-continuity folds into the existing analysis pass; performance and calibration are computed
-mechanically. Ad-hoc runs (`--test`, or `--thesis` filters) read prior history but don't
-overwrite the sidecar.
+thesis resets its history** (it's treated as new) unless you use `id`/`aliases` (below).
+This adds no extra Claude calls — the continuity folds into the existing analysis pass.
+Ad-hoc runs (`--test`, or `--thesis` filters) read prior history but don't overwrite the
+sidecar.
 
 ## Setup
 
@@ -114,10 +107,10 @@ version: 1                # bump when you amend the framing
 ```
 
 The point is to let you **rename or reframe a thesis without losing its track
-record**. History (continuity, the equity index, conviction calibration) resolves
+record**. History (continuity, catalyst resolutions) resolves
 through `id` plus `aliases` rather than the title slug, so when you rewrite a
 thesis, move its old title slug into `aliases` and every past week folds into the
-same timeline instead of orphaning a frozen row in the ledger.
+same timeline instead of starting over.
 
 A trailing `### Amendments` list documents why the framing changed:
 
@@ -134,13 +127,11 @@ as amended and:
 
 - tells the analyst its prior take was written under the old framing, to assess
   the thesis as it now stands rather than relitigating what you dropped, and to
-  say what the reframe means for the positions it was holding;
-- prints an `⚑ Amended (v1 → v2)` banner above the conviction line, with your
+  say what the reframe means for its prior take;
+- prints an `⚑ Amended (v1 → v2)` banner under the conviction line, with your
   amendment text, so the change reads as part of the story;
-- tags the conviction delta as "under an amended framing", since the two numbers
-  aren't measuring quite the same claim;
-- keeps the equity index and inception date running, but stamps `version_started`
-  so performance can be read per-framing as well as since inception.
+- keeps the inception date running, but stamps `version_started` so the history
+  can be read per-framing as well as since inception.
 
 Records written before this schema existed have no version and read as v1, so an
 untouched thesis never shows a phantom banner.
@@ -153,29 +144,21 @@ it reaches the model, so only your actual framing is analyzed.
 `status` decides how much work a thesis gets — so keeping an eye on a played-out
 idea, or closing one properly, stops being all-or-nothing.
 
-| status | Claude calls | Mock portfolio | In the report |
-|--------|--------------|----------------|---------------|
-| `active` | 2 (analysis + portfolio) | rebuilt and re-sized weekly | full section |
-| `watch` | 1 (status check) | carried and marked, never re-sized | short section with a **Watch** badge |
-| `retired` | 0 | — | one row in **Closed theses** |
+| status | Claude calls | In the report |
+|--------|--------------|---------------|
+| `active` | 1 (analysis) | full section |
+| `watch` | 1 (status check) | short section with a **Watch** badge |
+| `retired` | 0 | not in the report |
 
 **`watch`** is for a thesis whose main mispricing you think is played out but
 whose story you still want followed. It gets a short "what changed / does this
 still deserve watching" pass, suggests no new tickers, and is explicitly told
-that recommending retirement is a useful answer. Its book keeps being marked to
-market so the track record continues.
-
-> Entry prices on a carried book are re-based to the current price every week. A
-> watched thesis is never re-sized, so without that its weekly return would be
-> measured from the original entry each time and the same move would compound
-> into the equity index week after week.
+that recommending retirement is a useful answer.
 
 **`retired`** costs nothing — no prompt, no prices, no new history. Add
-`retired_on` and `retired_note` and the thesis leaves the live ledger for a
-**Closed theses** table carrying its final since-inception and vs-benchmark
-numbers plus your one-line reason. Its past catalyst verdicts stay in the record
-and still count toward conviction calibration. The new-thesis scan is told what
+`retired_on` and `retired_note` and the research-suggestions pass is told what
 you retired and why, and may only re-propose it by saying what has changed since.
+Its past catalyst verdicts stay in the record.
 
 ```yaml
 id: saas-reacceleration
@@ -195,21 +178,16 @@ suppliers, customers, input costs, competitors forced to respond, sectors that
 inherit the effect late — and to explain, for each name, *why it hasn't moved
 yet*. It's told that a short list of genuinely un-re-rated names beats a padded
 one, and that "the residual is empty" is an acceptable answer. The rest of the
-pass (steel man, devil's advocate, tickers, portfolio, conviction) is unchanged,
-and the section carries a **Residual** badge.
+pass (for / against, tickers, conviction) is unchanged, and the section carries
+a **Residual** badge.
 
 `spent` lists names whose re-rating you consider finished. They're named in the
 prompt as off-limits, but this stays guidance rather than a filter — the analyst
-may have a real reason to raise one again, and silently stripping it would
-desync the analysis text from the portfolio pass that reads it. A reappearance
-is logged instead:
+may have a real reason to raise one again. A reappearance is logged instead:
 
 ```
 [21:27:47]   Note: SNOW suggested again despite being listed spent — see the Notes for the stated reason.
 ```
-
-Spent names already held in the mock portfolio keep being marked — `spent`
-governs new suggestions, not existing positions.
 
 `mode` and `status` are independent. `active` + `residual` is the usual pairing:
 still worth a full weekly work-up, just pointed at the residual rather than the
@@ -238,7 +216,7 @@ What you care about in this subject, what counts as meaningful, sources you trus
 - `status: retired` skips the topic entirely (no call, not in the report). `watch`
   has no meaning for a topic and is treated as `active` with a warning.
 - Topics are **not** investment-framed: the Strategy Context preamble is not sent,
-  and there are no tickers, enrichment, or portfolio pass.
+  and there are no tickers or enrichment.
 - **What the report shows.** A `## Research Updates` section at the very top, with
   one block per topic:
 
@@ -260,8 +238,7 @@ What you care about in this subject, what counts as meaningful, sources you trus
   search. Last week's items are fed back so a story isn't reported twice unless it
   has a genuinely new development.
 - **History.** Each topic's items are stored under a separate `"topics"` key in the
-  sidecar (`reports/{date}_research.json`), keyed by id; the thesis ledger and
-  calibration ignore them.
+  sidecar (`reports/{date}_research.json`), keyed by id; thesis history ignores them.
 - **Cost.** One web-enabled Claude call per active topic per week. A failed call
   shows a short "research failed this week" note and (in batch mode) is retried
   like any other unit.
@@ -270,9 +247,9 @@ What you care about in this subject, what counts as meaningful, sources you trus
 ## Usage
 
 ```bash
-python thesis_research.py                          # all theses + new-thesis scan
+python thesis_research.py                          # all theses + topics + research suggestions
 python thesis_research.py --theses path/to/x.md    # override input file
-python thesis_research.py --skip-new-thesis-scan   # only refresh existing
+python thesis_research.py --skip-new-thesis-scan   # skip the closing research-suggestions pass
 python thesis_research.py --skip-topics            # theses only, no research topics
 python thesis_research.py --thesis "AI infra"      # filter theses and topics by title substring
 python thesis_research.py --test                   # print, don't save
@@ -286,7 +263,7 @@ A typical run takes 5–15 minutes depending on thesis count and web-search dept
 Running everything at once does one Claude call per thesis back-to-back, which
 spikes the Claude Code subscription's rolling 5-hour quota hard. Weekend-batch
 mode spreads the work out: each scheduled run researches **one** thesis and saves
-the result. The slot that finishes the **last** unit (the new-thesis scan always
+the result. The slot that finishes the **last** unit (the research-suggestions pass always
 runs last) assembles the finished report on the spot — so a small book is done the
 same evening rather than waiting for Monday. A Monday step remains as a fallback
 for batches a weekend slot never managed to complete. Same model, same prompts,
@@ -302,8 +279,8 @@ How it works:
 - `--research-next` creates a **batch manifest** (`reports/partial/batch_{Monday}.json`)
   on its first run of the weekend, snapshotting `theses.md` so mid-weekend edits
   can't corrupt an in-progress batch. Each subsequent run picks the next pending
-  thesis (the new-thesis scan runs last) and fully finishes it — a web research
-  pass plus a price-grounded portfolio pass — recording both. Research topics are units too (one web call each, run after the theses and before the scan). A failed call leaves
+  thesis (the research-suggestions pass runs last) and finishes it with one web research
+  call. Research topics are units too (one web call each, run after the theses and before the suggestions). A failed call leaves
   the unit pending and a later run retries it from the top. **When that run
   finishes the last unit it assembles the report automatically** — no need to wait
   for Monday. Once the report exists, surplus weekend slots see it and no-op.
@@ -311,7 +288,9 @@ How it works:
   fallback task) reads the manifest, enriches every ticker in one pass (so all
   prices share one snapshot), writes `reports/{Monday}_research.md`, and archives
   the manifest. Theses that never completed are flagged in the report rather than
-  blocking it. If the report is already assembled it's a clean no-op.
+  blocking it. If the report is already assembled it's a clean no-op. (A unit file
+  written by an older version, with a leftover `portfolio_response`, still assembles; that
+  field is ignored.)
 
 ### Scheduling it
 
@@ -331,14 +310,13 @@ the Monday task only does work if no weekend slot completed the batch (e.g. the
 machine was asleep for the finishing slot).
 
 Sixteen weekend slots, 3 hours apart — a full day's worth on **each** of Saturday
-and Sunday. Any rolling 5-hour quota window touches at most ~2 theses; each thesis
-makes two Claude calls (research + portfolio; the portfolio pass runs with
-WebSearch off, so it's the cheaper of the two), so budget ~4 calls per window.
+and Sunday. Any rolling 5-hour quota window touches at most ~2 units; each makes
+one Claude call, so budget ~2 calls per window.
 Because the batch auto-assembles once the last unit finishes, every slot after
 that no-ops — so the dense schedule costs nothing once the report is out. The
 duplicated second day is deliberate: if the machine is off for all of Saturday,
-Sunday alone still has 8 slots, enough to research every thesis plus the new-thesis
-scan. **If your book ever exceeds ~7 units** (theses plus active topics, with the scan as the 8th — the per-day
+Sunday alone still has 8 slots, enough to research every thesis plus the suggestions
+pass. **If your book ever exceeds ~7 units** (theses plus active topics, with the suggestions pass as the 8th — the per-day
 slot count), add more triggers to `setup_schedule.ps1` and re-run it (re-running
 is safe — it replaces the tasks).
 
@@ -351,7 +329,7 @@ Logs land in `logs/weekend.log` and `logs/assemble.log`. Verify the tasks with
 python -m pytest tests/ -q
 ```
 
-Covers the parsing/math core (ticker extraction, portfolio-table parsing, weekly-return and benchmark-index math, `.env` loading) with no network or Claude calls.
+Covers the parsing and rendering core (ticker extraction, the Names-to-watch table, conviction and next-catalyst lines, suggestion parsing, batch assembly, `.env` loading) with no network or Claude calls.
 
 ## Privacy: what's gitignored (and the tripwire)
 

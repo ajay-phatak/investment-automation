@@ -2,11 +2,12 @@
 """
 Thesis-Based Market Research Agent
 
-Reads a Markdown file of investment theses and, for each one, produces a
-steel-man / devil's-advocate analysis plus suggested indexes and stocks with
-upside/downside if the thesis is right. Suggested tickers are enriched with
-live price + 52-week range so you can see where each name sits relative to
-its own history.
+Reads a Markdown file of investment theses and research topics and, for each
+thesis, produces a short for / against read plus a "names to watch" table of
+indexes and stocks that would move if the thesis plays out, each with its live
+price and one-week change. It is a research agent, not a trading agent: it
+builds no portfolios and gives no sizing. A closing "research suggestions"
+section surfaces developments you are not yet tracking.
 
 Drives Claude via the local Claude Code CLI (`claude -p`) with WebSearch
 enabled, so research is grounded in current information rather than the
@@ -17,7 +18,7 @@ Designed to be safely public: never reads or references portfolio positions.
 Inputs are beliefs; outputs are research notes.
 
 Usage:
-    python thesis_research.py                          # all theses + new-thesis scan
+    python thesis_research.py                          # all theses + topics + research suggestions
     python thesis_research.py --theses path/to/x.md    # override input path
     python thesis_research.py --skip-new-thesis-scan   # only refresh existing
     python thesis_research.py --thesis "AI infra"      # filter by title substring
@@ -96,15 +97,6 @@ CLAUDE_MODEL = "claude-fable-5"
 CLAUDE_FALLBACK_MODEL = "claude-opus-4-8"
 # Web research is materially slower than the price-only brief — give it room.
 CLAUDE_TIMEOUT_SEC = 900
-
-# Each thesis gets a hypothetical, educational mock portfolio of this size.
-# One-line edit to change it — applies to both the all-at-once and weekend runs.
-MOCK_PORTFOLIO_USD = 5000
-
-# Benchmark for performance comparison. Always enriched alongside thesis tickers;
-# each sidecar record stores its price + a running benchmark index so every
-# weekly/since-inception number can be read against the market.
-BENCHMARK_TICKER = "SPY"
 
 # Optional Obsidian delivery: when OBSIDIAN_VAULT_DIR is set (usually via .env),
 # every saved report is also written into the vault. Plain file write — Obsidian
@@ -462,9 +454,9 @@ def run_preflight(args) -> None:
 
 # A `## Thesis:` heading may be followed by an optional yaml control block giving
 # the thesis a STABLE identity (`id`) plus `aliases` — history keys it was tracked
-# under before it was renamed. Continuity, the equity index and the calibration
-# ledger all resolve through those keys instead of the title slug, so a thesis can
-# be renamed or reframed without orphaning its track record. An optional trailing
+# under before it was renamed. Continuity and the catalyst resolutions all
+# resolve through those keys instead of the title slug, so a thesis can
+# be renamed or reframed without orphaning its history. An optional trailing
 # `### Amendments` list records why the framing changed. Both are stripped from the
 # body so only the investor's actual framing reaches the prompts; a file with
 # neither parses to defaults and behaves exactly as it did before the schema.
@@ -656,10 +648,22 @@ def _alpaca_invalid_symbol(error_text: str, symbols: list[str]) -> str | None:
     return None
 
 
+def _week_change(price, close_5d_ago) -> float | None:
+    """Fractional move over the last five trading days, or None when there is
+    not enough history (or a zero base) to compute one."""
+    try:
+        if close_5d_ago in (None, 0):
+            return None
+        change = float(price) / float(close_5d_ago) - 1.0
+    except (TypeError, ValueError):
+        return None
+    return round(change, 4) if change == change else None
+
+
 def _fetch_alpaca_52w(tickers: list[str]) -> dict:
     """Pull ~1Y of daily bars from Alpaca for all tickers in one batched
-    request. Returns {ticker: {price, low_52w, high_52w, source}} for tickers
-    that came back with data."""
+    request. Returns {ticker: {price, low_52w, high_52w, chg_1w, source}} for
+    tickers that came back with data."""
     out: dict[str, dict] = {}
     if not (ALPACA_KEY and ALPACA_SECRET):
         print("  Alpaca credentials not set (ALPACA_API_KEY / ALPACA_API_SECRET, "
@@ -721,6 +725,7 @@ def _fetch_alpaca_52w(tickers: list[str]) -> dict:
             "price": round(price, 4),
             "low_52w": round(low_52w, 4),
             "high_52w": round(high_52w, 4),
+            "chg_1w": _week_change(price, recent[-6].close if len(recent) > 5 else None),
             "source": f"alpaca-{ALPACA_FEED}",
         }
     return out
@@ -764,6 +769,7 @@ def _fetch_yfinance_52w(tickers: list[str]) -> dict:
             "price": round(float(price), 4),
             "low_52w": round(float(low_52w), 4),
             "high_52w": round(float(high_52w), 4),
+            "chg_1w": _week_change(price, hist["Close"].iloc[-6] if len(hist) > 5 else None),
             "source": "yfinance",
         }
     failed = sorted(t for t, info in out.items() if "error" in info)
@@ -787,14 +793,6 @@ def enrich_tickers(tickers: list[str]) -> dict:
     return data
 
 
-def position_pct(price: float, low: float, high: float) -> str:
-    """Where in the 52w range does the current price sit? 0% = at low, 100% = at high."""
-    if high <= low:
-        return "n/a"
-    pct = (price - low) / (high - low) * 100
-    return f"{pct:.0f}%"
-
-
 def _is_priced(info: dict | None) -> bool:
     """True only if enrichment carries a usable, finite price. Filters out error
     entries and NaN prices (yfinance occasionally returns NaN for some listings)."""
@@ -808,13 +806,16 @@ def _is_priced(info: dict | None) -> bool:
 
 YAML_BLOCK_RE = re.compile(r"```yaml\s*\n(.*?)\n```", re.DOTALL)
 TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
-SCAN_THESIS_RE = re.compile(r"^###\s*Thesis:\s*(.+?)\s*$", re.MULTILINE)
+SUGGESTION_HEADING_RE = re.compile(r"^###\s*(Thesis|Topic):\s*(.+?)\s*$",
+                                   re.IGNORECASE | re.MULTILINE)
 
 
 def extract_tickers_from_response(response: str) -> list[str]:
     """Pull every ticker symbol out of every yaml block in the response.
-    Tolerates dict-of-lists ({upside: [...], downside: [...]}), flat lists,
-    and the new-thesis 'tickers_to_research' shape."""
+    Tolerates dict-of-lists ({upside: [...], downside: [...]}) and flat lists.
+    Never run this on a research-suggestions response: its paste-ready
+    theses.md entries carry their own yaml control blocks (id/status), whose
+    words would be misread as tickers."""
     found: list[str] = []
     for m in YAML_BLOCK_RE.finditer(response):
         try:
@@ -829,24 +830,12 @@ def extract_tickers_from_response(response: str) -> list[str]:
 
 
 def parse_scan_suggestions(response: str) -> list[dict]:
-    """Parse a new-thesis-scan response into [{title, tickers}], pairing each
-    '### Thesis:' heading with the tickers_to_research block in its segment."""
-    out: list[dict] = []
-    matches = list(SCAN_THESIS_RE.finditer(response))
-    for i, m in enumerate(matches):
-        seg_end = matches[i + 1].start() if i + 1 < len(matches) else len(response)
-        segment = response[m.start():seg_end]
-        tickers: list[str] = []
-        for ym in YAML_BLOCK_RE.finditer(segment):
-            try:
-                data = yaml.safe_load(ym.group(1))
-            except yaml.YAMLError:
-                continue
-            if isinstance(data, dict) and "tickers_to_research" in data:
-                tickers = [t.strip().upper() for t in _walk_strings(data)
-                           if t.strip() and TICKER_RE.match(t.strip().upper())]
-        out.append({"title": m.group(1).strip(), "tickers": tickers})
-    return out
+    """Parse a research-suggestions response into [{title, kind}], one per
+    '### Thesis:' / '### Topic:' heading (kind is "thesis" or "topic"). Only
+    three-hash headings count, so the paste-ready `## Thesis:` entry nested in
+    each suggestion's markdown block is never mistaken for a suggestion."""
+    return [{"title": m.group(2).strip(), "kind": m.group(1).lower()}
+            for m in SUGGESTION_HEADING_RE.finditer(response)]
 
 
 def _walk_strings(node):
@@ -861,73 +850,77 @@ def _walk_strings(node):
             yield from _walk_strings(v)
 
 
-def render_ticker_table(yaml_text: str, enrichment: dict) -> str:
-    """Replace a yaml block (already parsed shape) with a markdown table.
-    Handles the {upside, downside} shape and the {tickers_to_research} shape."""
-    try:
-        data = yaml.safe_load(yaml_text)
-    except yaml.YAMLError:
-        return f"```yaml\n{yaml_text}\n```"
+NAMES_SECTION_RE = re.compile(
+    r"^###[ \t]*(Indexes|Stocks|Notes)\b[^\n]*\n(.*?)(?=^###[ \t]|\Z)",
+    re.DOTALL | re.MULTILINE | re.IGNORECASE)
+NOTE_LINE_RE = re.compile(
+    r"^[ \t]*(?:[-*][ \t]+)?\*\*[ \t]*([^*:]+?)[ \t]*:?[ \t]*\*\*[ \t]*:?[ \t]*(.*)$")
 
-    rows: list[tuple[str, str]] = []  # (side_label, ticker)
-    if isinstance(data, dict):
-        for key, val in data.items():
-            label = str(key)
-            if isinstance(val, list):
-                for t in val:
-                    if isinstance(t, str):
-                        rows.append((label, t.strip().upper()))
-            elif isinstance(val, str):
-                rows.append((label, val.strip().upper()))
-    elif isinstance(data, list):
-        for t in data:
-            if isinstance(t, str):
-                rows.append(("", t.strip().upper()))
 
-    if not rows:
-        return f"```yaml\n{yaml_text}\n```"
-
-    lines = [
-        "| Ticker | Side | Price | 52w Low | 52w High | % of Range |",
-        "|--------|------|-------|---------|----------|------------|",
-    ]
-    for side, ticker in rows:
-        info = enrichment.get(ticker)
-        if not _is_priced(info):
-            err = (info or {}).get("error", "no data")
-            lines.append(f"| {ticker} | {side} | _{err}_ | — | — | — |")
+def _watch_rows(section_body: str) -> list[tuple[str, str]]:
+    """(side, ticker) pairs from the yaml block of an Indexes/Stocks section."""
+    rows: list[tuple[str, str]] = []
+    for m in YAML_BLOCK_RE.finditer(section_body):
+        try:
+            data = yaml.safe_load(m.group(1))
+        except yaml.YAMLError:
             continue
-        lines.append(
-            f"| {ticker} | {side} | ${info['price']:.2f} | "
-            f"${info['low_52w']:.2f} | ${info['high_52w']:.2f} | "
-            f"{position_pct(info['price'], info['low_52w'], info['high_52w'])} |"
-        )
-    return "\n".join(lines)
+        if not isinstance(data, dict):
+            continue
+        for key, val in data.items():
+            label = str(key).lower()
+            side = "up" if label.startswith("up") else "down" if label.startswith("down") else label
+            for t in (val if isinstance(val, list) else [val]):
+                if isinstance(t, str) and t.strip():
+                    rows.append((side, t.strip().upper()))
+    return rows
 
 
-def replace_yaml_blocks_with_tables(response: str, enrichment: dict) -> str:
-    """Walk every ```yaml block in the response and swap it for a rendered table."""
-    def _sub(match: re.Match) -> str:
-        return render_ticker_table(match.group(1), enrichment)
-    return YAML_BLOCK_RE.sub(_sub, response)
+def _fmt_change(value) -> str:
+    if isinstance(value, (int, float)) and value == value:
+        return f"{value * 100:+.1f}%"
+    return "—"
 
 
-def format_enrichment_table(enrichment: dict) -> str:
-    """Render enriched tickers into a compact Markdown price table for feeding into
-    the portfolio (pass-2) prompt. Skips tickers that errored or have no data."""
-    rows = [
-        f"| {t} | ${info['price']:.2f} | ${info['low_52w']:.2f} | ${info['high_52w']:.2f} | "
-        f"{position_pct(info['price'], info['low_52w'], info['high_52w'])} |"
-        for t, info in sorted(enrichment.items())
-        if _is_priced(info)
-    ]
+def render_names_to_watch(analysis: str, enrichment: dict) -> str:
+    """Collapse the model's Indexes + Stocks + Notes sections into one
+    `### Names to watch` table (Ticker | Side | Price | 1w | Why): indexes
+    first, then stocks, with each ticker's Notes line as its Why. Price and 1w
+    come from enrichment; unpriced names show "—". Text without any parseable
+    ticker block (a watch-mode response, say) is returned untouched."""
+    matches = list(NAMES_SECTION_RE.finditer(analysis))
+    rows: list[tuple[str, str]] = []
+    for kind in ("indexes", "stocks"):
+        for m in matches:
+            if m.group(1).lower() == kind:
+                rows += _watch_rows(m.group(2))
     if not rows:
-        return "(no live prices available)"
-    header = [
-        "| Ticker | Price | 52w Low | 52w High | % of Range |",
-        "|--------|-------|---------|----------|------------|",
-    ]
-    return "\n".join(header + rows)
+        return analysis
+    notes: dict[str, str] = {}
+    for m in matches:
+        if m.group(1).lower() != "notes":
+            continue
+        for line in m.group(2).splitlines():
+            nm = NOTE_LINE_RE.match(line)
+            if nm:
+                notes.setdefault(nm.group(1).strip().upper(), nm.group(2).strip())
+
+    lines = ["### Names to watch", "",
+             "| Ticker | Side | Price | 1w | Why |",
+             "|--------|------|-------|----|-----|"]
+    seen: set[tuple[str, str]] = set()
+    for side, ticker in rows:
+        if (ticker, side) in seen:
+            continue
+        seen.add((ticker, side))
+        info = enrichment.get(ticker)
+        price, week = (f"${info['price']:.2f}", _fmt_change(info.get("chg_1w"))) \
+            if _is_priced(info) else ("—", "—")
+        lines.append(f"| {ticker} | {side} | {price} | {week} | "
+                     f"{_md_cell(notes.get(ticker, '')) or '—'} |")
+    kept = NAMES_SECTION_RE.sub("", analysis).strip()
+    table = "\n".join(lines)
+    return f"{kept}\n\n{table}" if kept else table
 
 
 # ── Prompt builders ─────────────────────────────────────────────────────────
@@ -974,9 +967,9 @@ def build_analysis_prompt(strategy_preamble: str, thesis: dict, allow_web: bool,
     continuity = f"\n\n{prior_context}\n" if prior_context else ""
     since_section = (
         "### Since last week\n"
-        "3-6 bullets on what has changed since your prior take: did the catalysts you "
-        "flagged resolve (and how), did price action confirm or contradict the thesis, and "
-        "what is the net effect on conviction. Be specific — cite dates and numbers.\n\n"
+        "2-3 bullets, numbers and dates only: did the catalysts you flagged resolve "
+        "(and how), did price action confirm or contradict the thesis, and what is the "
+        "net effect on conviction. No narrative.\n\n"
         if prior_context else ""
     )
     direction_values, outcomes_block, outcomes_rule = _catalyst_meta_spec(
@@ -1018,18 +1011,18 @@ THE THESIS UNDER REVIEW:
 YOUR JOB:
 {web_instruction}{residual_block}
 
-Produce a critical analysis of this thesis. Bear in mind: by definition, a thesis like this is one where the investor disagrees with the market, so you SHOULD expect to find more weight of evidence on the "against" side — that's fine, the goal is to give them ammunition for both sides so they can re-examine their conviction.
+Stress-test this thesis. By definition the investor disagrees with the market, so expect more weight of evidence on the "against" side — that's fine; the goal is ammunition for both sides, kept brief. This report is skimmed, so no preamble and no padding.
 
 OUTPUT FORMAT — follow exactly. Do not add a top-level header; the script wraps your output.
 
-{since_section}### Steel man (best arguments FOR the thesis)
-3-6 bullets. Be concrete and specific — cite numbers, names, dates, recent events. Skip generic platitudes.
+{since_section}### For
+1-2 bullets, each at most 30 words: the single strongest argument(s) for the thesis. Be concrete — numbers, names, dates. If only one is genuinely strong, give one bullet; do not pad.
 
-### Devil's advocate (best arguments AGAINST the thesis)
-3-6 bullets. Same standard. The strongest counter-arguments, not the easiest ones.
+### Against
+1-2 bullets, each at most 30 words: the strongest counter-arguments, not the easiest. Same standard; one bullet if only one is genuinely strong.
 
 ### Indexes
-ETFs / index products that would have meaningful upside or downside if the thesis plays out. Keep it tight: 2-5 total. Use the `upside` and `downside` keys.
+ETFs / index products that would have meaningful upside or downside if the thesis plays out. Keep it tight: 1-3 total. Use the `upside` and `downside` keys.
 
 ```yaml
 upside: [TICKER1, TICKER2]
@@ -1037,7 +1030,7 @@ downside: [TICKER3]
 ```
 
 ### Stocks
-Single names with concentrated exposure to the thesis outcome. Prefer ones with clear catalyst geometry (earnings dates, regulatory milestones). 3-8 total.
+Single names with concentrated exposure to the thesis outcome. Prefer ones with clear catalyst geometry (earnings dates, regulatory milestones). 2-5 total.
 
 ```yaml
 upside: [TICKER4, TICKER5]
@@ -1045,7 +1038,7 @@ downside: [TICKER6]
 ```
 
 ### Notes
-One short line per ticker you suggested above, explaining why it's on the list. Format: `**TICKER**: rationale.` Keep each line under 25 words.
+One line per ticker you listed above, at most 15 words each. Format: `**TICKER**: reason.`
 
 Finally, end your output with a SINGLE fenced yaml metadata block — no heading, nothing after it. The script parses this, so keep it machine-clean:
 
@@ -1061,23 +1054,17 @@ CRITICAL FORMATTING RULES:
 - The Indexes/Stocks yaml blocks must use plain ASCII tickers (e.g. NVDA, SMH, TLRY). For non-US listings, use the full Yahoo-Finance-style symbol (e.g. TLRY.TO, SHOP.TO, ASML.AS).
 - Do not put commentary inside the yaml blocks — only the ticker lists.
 - If a side is empty (e.g. no clear downside indexes), use an empty list `[]`, do not omit the key.
-- Only the Indexes/Stocks lists and the final metadata block use yaml. Do NOT output a mock portfolio, scenario matrix, or trigger logic in this pass — those are built in a second pass once live prices are available.
+- Only the Indexes/Stocks lists and the final metadata block use yaml. Do NOT output any portfolio, position sizing, scenario or trigger content.
 - The metadata block must have an integer `conviction` and ISO-format (YYYY-MM-DD) `catalysts` dates.
 - `catalysts` is forward-looking: upcoming events only — do not re-list catalysts that have already resolved.{outcomes_rule}
 """
 
 
-WATCH_PORTFOLIO_NOTE = (
-    "### Mock Portfolio\n\n"
-    "_Carried unchanged from the prior report — a watched thesis is marked to "
-    "market but not re-sized, so no new positions were built this week._")
-
-
 def build_watch_prompt(strategy_preamble: str, thesis: dict, allow_web: bool,
                        prior_context: str | None = None,
                        past_cats: list[dict] | None = None) -> str:
-    """Prompt for a thesis on WATCH: one cheap call, no ticker suggestions, no
-    portfolio pass. The investor believes the primary mispricing is largely
+    """Prompt for a thesis on WATCH: one cheap call, no ticker suggestions. The
+    investor believes the primary mispricing is largely
     played out and wants a status check, not a work-up — so the honest answer
     "there is nothing left here, retire it" has to be an easy one to give."""
     today = datetime.now(ET).strftime("%A, %B %d, %Y")
@@ -1094,7 +1081,7 @@ def build_watch_prompt(strategy_preamble: str, thesis: dict, allow_web: bool,
 
     return f"""You are an investment research analyst helping a sophisticated retail investor keep an eye on a thesis they have moved to WATCH. Today is {today}.
 
-A watched thesis is one whose primary mispricing the investor believes is largely played out. They are not sizing new positions in it — they want to know whether anything has changed enough to bring it back, or whether it is finished. This is a short status check, NOT a full work-up.
+A watched thesis is one whose primary mispricing the investor believes is largely played out. They are not looking for new names in it — they want to know whether anything has changed enough to bring it back, or whether it is finished. This is a short status check, NOT a full work-up.
 
 INVESTOR'S STRATEGY CONTEXT:
 {strategy_preamble or "(no strategy preamble provided)"}
@@ -1126,7 +1113,7 @@ catalysts:
 ```
 
 CRITICAL FORMATTING RULES:
-- Do NOT output an Indexes section, a Stocks section, a mock portfolio, or any ticker yaml list. This thesis is not being re-sized and no new names should be suggested.
+- Do NOT output an Indexes section, a Stocks section, or any ticker yaml list. No new names should be suggested for a watched thesis.
 - The metadata block must have an integer `conviction` and ISO-format (YYYY-MM-DD) `catalysts` dates.
 - `catalysts` is forward-looking: upcoming events only — do not re-list catalysts that have already resolved.{outcomes_rule}
 """
@@ -1135,8 +1122,7 @@ CRITICAL FORMATTING RULES:
 def warn_spent_suggestions(thesis: dict, tickers: list[str]) -> None:
     """Residual mode asks the analyst to leave the spent names alone. It stays
     guidance rather than a hard filter — the model may have a real reason to
-    raise one again, and silently stripping it would desync the analysis text
-    from the portfolio pass that reads it — so a reappearance is logged."""
+    raise one again — so a reappearance is logged."""
     spent = {t.upper() for t in (thesis.get("spent") or [])}
     if not spent:
         return
@@ -1146,56 +1132,33 @@ def warn_spent_suggestions(thesis: dict, tickers: list[str]) -> None:
               "listed spent — see the Notes for the stated reason.")
 
 
-def build_portfolio_prompt(strategy_preamble: str, thesis: dict, analysis_text: str, price_table: str) -> str:
-    today = datetime.now(ET).strftime("%A, %B %d, %Y")
-    return f"""You are an investment research analyst constructing a hypothetical, educational mock portfolio for one of a sophisticated retail investor's theses. Today is {today}. This is the SECOND pass: the analysis and candidate tickers already exist, and you now have LIVE prices to size positions accurately.
-
-INVESTOR'S STRATEGY CONTEXT:
-{strategy_preamble or "(no strategy preamble provided)"}
-
-THE THESIS:
-## Thesis: {thesis['title']}
-
-{thesis['body']}
-
-YOUR PRIOR ANALYSIS OF THIS THESIS (steel man, devil's advocate, suggested indexes/stocks, notes):
-{analysis_text}
-
-LIVE PRICES for the tickers surfaced above — these are real, fetched just now:
-{price_table}
-
-YOUR JOB: produce ONLY the three sections below. Do not repeat the analysis. Build everything from the tickers in the LIVE PRICES table — do not introduce tickers that aren't priced there.
-
-### Mock Portfolio (~${MOCK_PORTFOLIO_USD:,} hypothetical — educational, not financial advice)
-Construct ONE balanced hypothetical ${MOCK_PORTFOLIO_USD:,} allocation that expresses this thesis, sized against the live prices above. Present it as a **Markdown table** with columns: `Ticker | Role | Shares | Price | Allocation | Weight | Rationale`.
-- Compute `Shares = floor(Allocation / Price)` and set `Allocation = Shares × Price` (a small uninvested cash remainder is expected and fine).
-- End with a **Total** row that sums the actual Allocation column to ≈ ${MOCK_PORTFOLIO_USD:,}, and note any leftover cash.
-- `Role` is one of: `core`, `speculative`, `hedge`, `overlay`.
-  - `core` = liquid, lower-variance expression of the thesis (the anchor).
-  - `speculative` = concentrated, catalyst-direct, higher-variance satellite.
-  - `hedge` = offsets a specific risk in the book.
-  - `overlay` = an OPTIONAL small options sleeve (e.g. calls/puts on a core name) — at most one, kept modest. An options overlay has no live share price; size it by dollar premium, put "—" in the Shares/Price columns, and note the premium is an estimate.
-- Aim for genuine balance: a core anchor, one or two speculative satellites, and an optional small overlay — sized to each leg's conviction and risk, not split evenly by default.
-- If a ticker from your analysis has no row in the LIVE PRICES table, do not use it; if that leaves a gap, say so in one line under the table.
-
-### Scenario Matrix
-A **Markdown table** with columns: `Scenario | What it looks like | Portfolio impact`. Cover at least three rows: the thesis plays out, a partial / delayed outcome, and the thesis failing or being invalidated.
-
-### Trigger Logic
-The key catalyst date(s) and the specific conditions that would make you ADD, TRIM, or EXIT each leg. Be concrete about dates and price/event thresholds, using the live prices above as reference levels where useful.
-
-CRITICAL: The Mock Portfolio and Scenario Matrix MUST be Markdown tables, never yaml.
-"""
-
-
 SCAN_PROMPT_SUGGESTION_LIMIT = 12  # most recent prior suggestions fed back for dedup
 
 
-def build_new_thesis_prompt(strategy_preamble: str, existing_titles: list[str], allow_web: bool,
-                            prior_suggestions: list[dict] | None = None,
-                            retired_theses: list[dict] | None = None) -> str:
+SUGGESTION_SNIPPET_CHARS = 300  # how much of each tracked thesis/topic body the prompt carries
+
+
+def _snippet(body: str | None, limit: int = SUGGESTION_SNIPPET_CHARS) -> str:
+    """Whitespace-collapsed first `limit` chars of a body, for prompt context."""
+    text = " ".join((body or "").split())
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
+def _tracked_lines(items: list[dict]) -> str:
+    lines = []
+    for it in items:
+        snippet = _snippet(it.get("body"))
+        lines.append(f"- {it.get('title', '')}" + (f" — {snippet}" if snippet else ""))
+    return "\n".join(lines) or "(none)"
+
+
+def build_suggestions_prompt(strategy_preamble: str, theses: list[dict], topics: list[dict],
+                             allow_web: bool, prior_suggestions: list[dict] | None = None,
+                             retired_theses: list[dict] | None = None) -> str:
+    """Closing 'Research suggestions' pass: what is happening in the world that
+    the investor plausibly cares about but is not tracking. `theses` and
+    `topics` are the active ones (dicts with title + body)."""
     today = datetime.now(ET).strftime("%A, %B %d, %Y")
-    existing = "\n".join(f"- {t}" for t in existing_titles) or "(none)"
     # Retired ideas are not off-limits the way live ones are — the investor closed
     # them for a reason, so re-proposing one has to come with what changed since.
     retired_block = ""
@@ -1215,72 +1178,78 @@ THESES THEY PREVIOUSLY HELD AND RETIRED (do not re-propose one unless something 
         listed = "\n".join(f"- {s.get('date', '?')}: {s.get('title', '')}" for s in recent)
         prior_block = f"""
 
-IDEAS YOUR PREVIOUS SCANS ALREADY SUGGESTED (the investor reviewed these and did not adopt them — do NOT re-suggest them or close variants; bring genuinely fresh angles):
+IDEAS YOUR PREVIOUS SUGGESTION PASSES ALREADY OFFERED (the investor reviewed these and did not adopt them — do NOT re-suggest them or close variants; bring genuinely fresh angles):
 {listed}"""
     web_instruction = (
-        "Use WebSearch to scan recent news, macro data releases, central bank "
-        "communications, regulatory developments, earnings reactions, and price action "
-        "across major sectors. Look for places where the market's reaction (or lack of "
-        "reaction) implies a probability distribution that you'd argue with."
+        "Use WebSearch to scan recent news broadly — science, policy, technology, markets, "
+        "local real estate, health research, wherever this investor's interests point — not "
+        "just macro or market mispricing. Prefer primary sources and developments from the "
+        "last few weeks."
         if allow_web
-        else "WebSearch is disabled — propose theses based on your training knowledge, "
-             "and flag that current data would refine the picks."
+        else "WebSearch is disabled — work from your training knowledge, and flag that "
+             "current news would refine the picks."
     )
 
-    return f"""You are an investment research analyst helping a sophisticated retail investor expand their thesis book. Today is {today}.
+    return f"""You are a research assistant for a sophisticated retail investor. They use this report to inform their OWN trading decisions, and they also follow a few non-market topics out of plain interest. Today is {today}.
 
 INVESTOR'S STRATEGY CONTEXT:
 {strategy_preamble or "(no strategy preamble provided)"}
 
-THESES THEY ALREADY HOLD (do NOT re-suggest variants of these):
-{existing}{retired_block}{prior_block}
+THESES THEY ARE ALREADY TRACKING (do NOT re-suggest these or close variants):
+{_tracked_lines(theses)}
+
+TOPICS THEY ARE ALREADY FOLLOWING (same rule):
+{_tracked_lines(topics)}{retired_block}{prior_block}
 
 YOUR JOB:
 {web_instruction}
 
-Propose **1 or 2 new investment theses** that fit this investor's strategy and that the broader market appears to be mispricing right now. A good thesis here is:
-- Specific and falsifiable, not "I think tech goes up"
-- Has a clear gap between consensus and the proposer's view
-- Has a plausible catalyst path within 12-24 months (not pure long-term macro)
-- Distinct from anything in the existing list above
+Based on what they are keeping an eye on, surface 2-3 interesting developments happening in the world right now that they would plausibly care about but are NOT tracking. Stay adjacent to their interests; do not repeat anything above. Label each suggestion either:
+- Thesis — it has a market or investment angle worth forming a view on.
+- Topic — worth following, but there is no trade in it.
+Two strong suggestions beat three weak ones; don't pad.
 
 OUTPUT FORMAT — follow exactly:
 
-## Suggested new theses
+## Research suggestions
 
-### Thesis: <one-line declarative claim>
+### Thesis: <title>        (or  ### Topic: <title>)
 
-**Rationale:** 2-4 sentences on why you believe this and where the consensus gap is.
+**Why you'd care:** 1-2 sentences tying it to something they already track.
 
-**Why now:** 1-2 sentences on what recent development or data point makes this timely (vs. the same thesis 6 months ago).
+**Why now:** 1 sentence on the recent development.
 
-**Suggested tickers to research further:**
+Then a ready-to-paste entry for their theses.md file, in a fenced block that opens with FOUR backticks (the entry holds its own yaml fence) and is tagged markdown, in exactly this shape:
+
+````markdown
+## Thesis: <same title>
 
 ```yaml
-tickers_to_research: [TICKER1, TICKER2, TICKER3]
+id: short-kebab-case-id
+status: active
+version: 1
 ```
 
-(Repeat the structure for the second thesis if you have one. One strong thesis is better than two weak ones — don't pad.)
+One paragraph: the claim, where you think consensus is off, and what would confirm or break it.
+````
+
+For a Topic suggestion, the entry starts `## Topic: <same title>`, its yaml block carries only `id` and `status: active` (no version), and the paragraph says what to watch for and what counts as meaningful versus noise.
 
 CRITICAL FORMATTING RULES:
-- The yaml block must contain only plain ASCII tickers, no commentary.
-- Use Yahoo-Finance-style symbols for non-US listings.
+- The `###` suggestion heading must be exactly `### Thesis: ` or `### Topic: ` followed by the title; the nested entry uses `##` so the two are never confused.
+- Do not add ticker lists, price targets or position sizing — this is research, not a trade recommendation.
 """
 
 
-# ── History, performance & calibration ──────────────────────────────────────
+# ── History & catalyst tracking ─────────────────────────────────────────────
 #
 # Each report writes a structured sidecar (reports/{date}_research.json) capturing,
 # per thesis: conviction (1-5) + direction, catalysts (plus structured verdicts on
-# catalysts that came due), the mock-portfolio holdings with entry prices, the
-# realized weekly return of the PRIOR week's holdings, a running time-weighted
-# equity index (100 at inception), and a period-paired benchmark (BENCHMARK_TICKER)
-# price + index so performance reads against the market. This single store powers
-# week-over-week continuity (#3), the backtest ledger / calibration (#5), and the
-# catalyst calendar / resolution tracking.
+# catalysts that came due) and its lifecycle (version, inception). This single
+# store powers week-over-week continuity, the catalyst calendar and the catalyst
+# resolutions section. Sidecars written by older versions of the tool carry extra
+# per-thesis fields (mock-portfolio and performance data); nothing reads them.
 # Theses are matched across weeks by a normalized title key.
-
-CALIBRATION_MIN_PAIRS = 8  # need this many conviction→next-week-return pairs before reporting calibration
 
 # Structured verdicts on past-due catalysts (see build_analysis_prompt). Anything
 # else the model emits is coerced to "unscored" rather than polluting the stats.
@@ -1305,23 +1274,15 @@ def resolve_keys(thesis: dict) -> list[str]:
 
 
 def build_alias_map(theses: list[dict]) -> dict[str, str]:
-    """Map every historical key onto its thesis's canonical id, so the ledger
-    folds a renamed thesis's past records into one timeline instead of leaving
-    an orphaned row frozen at whatever its last tracked week happened to be."""
+    """Map every historical key onto its thesis's canonical id, so the
+    resolutions fold a renamed thesis's past records into one timeline instead
+    of leaving them under a title that no longer appears in the report."""
     out: dict[str, str] = {}
     for t in theses:
         keys = resolve_keys(t)
         for k in keys:
             out[k] = keys[0]
     return out
-
-
-def _to_float(s):
-    """Lenient float parse: strips $ , % and whitespace; returns None on failure."""
-    try:
-        return float(str(s).replace("$", "").replace(",", "").replace("%", "").strip())
-    except (TypeError, ValueError):
-        return None
 
 
 def split_meta_block(response: str) -> tuple[dict | None, str]:
@@ -1414,42 +1375,6 @@ def detect_amendment(thesis: dict, prior_rec: dict | None) -> dict | None:
             "entries": amendments_since(thesis, prior_version)}
 
 
-def parse_portfolio_table(portfolio_md: str) -> list[dict]:
-    """Parse holdings out of the pass-2 Mock Portfolio markdown table. Returns
-    [{ticker, role, shares, entry_price, weight_pct, is_option}]. Skips the header,
-    separator, and Total rows. Rows with '—'/blank shares or price are options
-    (excluded from P&L)."""
-    m = re.search(r"#{2,4}\s*Mock Portfolio.*?\n(.*?)(?:\n#{2,4}\s|\Z)",
-                  portfolio_md, re.DOTALL | re.IGNORECASE)
-    region = m.group(1) if m else portfolio_md
-    holdings: list[dict] = []
-    for line in region.splitlines():
-        line = line.strip()
-        if not line.startswith("|"):
-            continue
-        cells = [c.strip() for c in line.strip("|").split("|")]
-        if len(cells) < 6:
-            continue
-        first = cells[0].lower()
-        if first in ("ticker", "") or set(cells[0]) <= set("-: "):  # header / separator
-            continue
-        if "total" in first:
-            continue
-        shares_s, price_s = cells[2].strip("* `"), cells[3].strip("* `")
-        is_option = (shares_s in ("—", "-", "") or price_s in ("—", "-", ""))
-        entry_price = _to_float(price_s)
-        ticker_raw = cells[0].strip("* `").strip()
-        holdings.append({
-            "ticker": ticker_raw.upper() if not is_option else ticker_raw,
-            "role": cells[1].strip("* `").lower(),
-            "shares": _to_float(shares_s),
-            "entry_price": entry_price,
-            "weight_pct": _to_float(cells[5].strip("* `")),
-            "is_option": bool(is_option) or entry_price is None,
-        })
-    return holdings
-
-
 def load_prior_state(keys: str | list[str], before_date: str) -> tuple[str, dict] | None:
     """Most recent sidecar (date < before_date) containing this thesis. `keys` is
     its id plus any aliases (see resolve_keys), so a renamed thesis still finds
@@ -1474,9 +1399,10 @@ def load_prior_state(keys: str | list[str], before_date: str) -> tuple[str, dict
 
 
 def load_scan_suggestions(before_date: str) -> list[dict]:
-    """Every past new-thesis-scan suggestion from sidecars dated < before_date,
-    oldest first, deduped by normalized title (the original suggestion wins so
-    its track record starts from the first time the idea surfaced)."""
+    """Every past research suggestion from sidecars dated < before_date, oldest
+    first, deduped by normalized title (the original suggestion wins). Older
+    records may carry tickers/prices from the retired basket track record;
+    they pass through untouched."""
     seen: set[str] = set()
     out: list[dict] = []
     for p in sorted(REPORTS_DIR.glob("*_research.json")):
@@ -1495,67 +1421,17 @@ def load_scan_suggestions(before_date: str) -> list[dict]:
     return out
 
 
-def build_suggestion_records(suggestions: list[dict], enrichment: dict, report_date: str) -> list[dict]:
-    """Sidecar records for this run's scan suggestions, snapshotting the price of
-    every priceable suggested ticker so future runs can mark the basket."""
-    records = []
-    for s in suggestions:
-        prices = {t: enrichment[t]["price"] for t in s.get("tickers", [])
-                  if _is_priced(enrichment.get(t))}
-        records.append({"key": thesis_key(s["title"]), "title": s["title"],
-                        "date": report_date, "tickers": s.get("tickers", []),
-                        "prices": prices})
-    return records
-
-
-def compute_weekly_return(prior_holdings: list[dict], enrichment: dict) -> tuple[list[dict], float | None]:
-    """Mark prior holdings to current prices. Returns (legs, weekly_return).
-    Excludes option legs and legs with no current/entry price; renormalizes weights
-    across the priced equity legs. weekly_return is None if nothing is priceable."""
-    legs, total_w = [], 0.0
-    for h in prior_holdings:
-        entry = h.get("entry_price")
-        info = enrichment.get((h.get("ticker") or "").upper())
-        if h.get("is_option"):
-            legs.append({**h, "status": "option (excluded)"})
-        elif entry in (None, 0) or not _is_priced(info):
-            legs.append({**h, "status": "no current price (excluded)"})
-        else:
-            w = h.get("weight_pct") or 0.0
-            total_w += w
-            legs.append({**h, "now": info["price"], "ret": info["price"] / entry - 1.0, "status": "ok"})
-    if total_w <= 0:
-        return legs, None
-    weekly = sum(l["ret"] * (l["weight_pct"] or 0.0) for l in legs if l["status"] == "ok") / total_w
-    return legs, weekly
-
-
-def roll_holdings(holdings: list[dict], enrichment: dict) -> list[dict]:
-    """Carry a portfolio forward unchanged but re-base every entry price to the
-    current price.
-
-    An active thesis rebuilds its portfolio each week, so entry prices are always
-    last week's marks and the weekly returns chain correctly. A dormant thesis is
-    never re-sized — so without this re-basing its 'weekly' return would be
-    measured from the ORIGINAL entry every week, and the same move would compound
-    into the equity index over and over. Legs with no current price keep their old
-    basis (there is nothing to re-base against); their next measured return spans
-    the gap."""
-    rolled = []
-    for h in holdings:
-        info = enrichment.get((h.get("ticker") or "").upper())
-        if h.get("is_option") or not _is_priced(info):
-            rolled.append(dict(h))
-            continue
-        rolled.append({**h,
-                       "original_entry": h.get("original_entry", h.get("entry_price")),
-                       "entry_price": info["price"]})
-    return rolled
+def build_suggestion_records(suggestions: list[dict], report_date: str) -> list[dict]:
+    """Sidecar records for this run's suggestions — what was offered and when,
+    so later runs can avoid re-suggesting it."""
+    return [{"key": thesis_key(s["title"]), "title": s["title"],
+             "kind": s.get("kind", "thesis"), "date": report_date}
+            for s in suggestions]
 
 
 def build_prior_context(prior_date: str, rec: dict, today: str,
                        amendment: dict | None = None) -> str:
-    """Compact continuity block injected into the pass-1 analysis prompt. When
+    """Compact continuity block injected into the analysis prompt. When
     `amendment` is set the investor has reframed the thesis since that prior
     take, so the block says so explicitly — otherwise the model would keep
     arguing a framing its own reader has already moved on from."""
@@ -1569,10 +1445,6 @@ def build_prior_context(prior_date: str, rec: dict, today: str,
             tag = " (NOW PAST — assess what happened)" if d and d <= today else " (upcoming)"
             parts.append(f"{d} {what}{tag}".strip())
         lines.append("- Catalysts you flagged: " + "; ".join(parts))
-    held = [f"{h['ticker']} ${h['entry_price']:.2f} ({h.get('role', '')})"
-            for h in (rec.get("holdings") or []) if not h.get("is_option") and h.get("entry_price")]
-    if held:
-        lines.append("- Prior mock-portfolio holdings (entry prices): " + ", ".join(held))
     if amendment:
         lines.append("")
         lines.append(f"AMENDED SINCE THAT TAKE (v{amendment['from']} -> v{amendment['to']}) "
@@ -1584,7 +1456,7 @@ def build_prior_context(prior_date: str, rec: dict, today: str,
             "The prior take above was written under the OLD framing. Assess the thesis "
             "AS IT NOW STANDS — do not relitigate the framing the investor has already "
             "dropped. In 'Since last week', say plainly what the reframe means for the "
-            "prior holdings: which still fit the new framing and which no longer do.")
+            "prior take.")
         lines.append("")
     lines.append("Use WebSearch to determine what actually changed since then.")
     return "\n".join(lines)
@@ -1655,63 +1527,47 @@ def render_amendment_banner(amendment: dict | None) -> str:
     return "\n".join(lines)
 
 
-def render_conviction_line(meta: dict, prior_conv: int | None,
-                           amended: bool = False) -> str:
+def render_next_catalyst(catalysts: list[dict], report_date: str) -> str:
+    """`**Next catalyst:** YYYY-MM-DD — what` for the earliest catalyst on or
+    after the report date, or "" when none is dated in the future."""
+    anchor = date.fromisoformat(report_date)
+    upcoming = []
+    for c in catalysts or []:
+        try:
+            d = date.fromisoformat(str(c.get("date", "")))
+        except ValueError:
+            continue
+        if d >= anchor:
+            upcoming.append((d, str(c.get("what", "")).strip()))
+    if not upcoming:
+        return ""
+    d, what = min(upcoming)
+    return f"**Next catalyst:** {d.isoformat()} — {what}" if what else f"**Next catalyst:** {d.isoformat()}"
+
+
+def render_conviction_line(meta: dict, prior_conv: int | None) -> str:
+    """`**Conviction n/5 ↑** — note`; the arrow compares with last week's
+    conviction and is omitted when there is no prior week to compare."""
     conv = meta.get("conviction")
-    conv_s = f"{conv}/5" if conv is not None else "n/a"
-    if conv is not None and prior_conv is not None:
-        tag = (f"↑ from {prior_conv} last week" if conv > prior_conv
-               else f"↓ from {prior_conv} last week" if conv < prior_conv
-               else f"unchanged at {prior_conv}")
-        # Across a reframe the two numbers are not measuring the same claim.
-        if amended:
-            tag += ", under an amended framing"
+    if conv is None:
+        head = "**Conviction n/a**"
     else:
-        tag = "first read"
+        arrow = ""
+        if isinstance(prior_conv, int):
+            arrow = " ↑" if conv > prior_conv else " ↓" if conv < prior_conv else " →"
+        head = f"**Conviction {conv}/5{arrow}**"
     note = meta.get("conviction_note") or ""
-    return f"**Conviction: {conv_s}** ({tag})" + (f" — _{note}_" if note else "")
+    return f"{head} — {note}" if note else head
 
 
-def render_performance_block(prior_date, legs, weekly_return, equity_index, inception_date,
-                             bench_weekly=None, bench_index=None, carried=False) -> str:
-    if not legs:
-        return ("### Portfolio performance\n\n"
-                "_First tracked week — week-over-week performance starts next report._")
-    head = ["| Ticker | Entry | Now | Δ% | Weight |", "|--------|-------|-----|-----|--------|"]
-    rows = []
-    for l in legs:
-        w = l.get("weight_pct") or 0.0
-        if l.get("status") == "ok":
-            rows.append(f"| {l['ticker']} | ${l['entry_price']:.2f} | ${l['now']:.2f} | "
-                        f"{l['ret'] * 100:+.1f}% | {w:.0f}% |")
-        else:
-            entry = f"${l['entry_price']:.2f}" if l.get("entry_price") else "—"
-            rows.append(f"| {l['ticker']} | {entry} | — | _{l.get('status', '')}_ | {w:.0f}% |")
-    wk = f"{weekly_return * 100:+.1f}%" if weekly_return is not None else "n/a"
-    wk_b = f" (vs {BENCHMARK_TICKER} {bench_weekly * 100:+.1f}%)" if bench_weekly is not None else ""
-    si_b = (f" vs {BENCHMARK_TICKER} {bench_index - 100:+.1f}%"
-            if isinstance(bench_index, (int, float)) else "")
-    held = " · _carried unchanged; not re-sized_" if carried else ""
-    summary = (f"\n\n**Thesis weekly return:** {wk}{wk_b} (prior portfolio from {prior_date}) · "
-               f"**Since inception ({inception_date}):** {equity_index - 100:+.1f}%{si_b} "
-               f"(index {equity_index:.1f}){held}")
-    return "### Portfolio performance\n\n" + "\n".join(head + rows) + summary
-
-
-def compute_and_render(results: list[dict], enrichment: dict, report_date: str) -> tuple[list[str], list[dict]]:
+def compute_and_render(results: list[dict], report_date: str) -> tuple[list[str], list[dict]]:
     """Shared post-processing for both flows. For each normalized thesis result
-    {key, keys, title, meta, holdings, rendered_analysis, portfolio_text}, compute
-    the week-over-week performance + running equity index (and the matching
-    benchmark index), render the full section, and build the sidecar record.
-    `keys` is the thesis's id plus aliases (resolve_keys) and defaults to `key`
-    alone — without it a renamed thesis would restart its equity index at 100.
+    {key, keys, title, meta, rendered_analysis, ...lifecycle}, look up last
+    week's record (for the conviction arrow, amendment detection and lifecycle
+    stamps), render the full section and build the sidecar record. `keys` is
+    the thesis's id plus aliases (resolve_keys) and defaults to `key` alone —
+    without it a renamed thesis would lose its history.
     Returns (sections aligned to results, sidecar records)."""
-    bench_info = enrichment.get(BENCHMARK_TICKER)
-    bench_now = bench_info["price"] if _is_priced(bench_info) else None
-    if bench_now is None:
-        print(f"[{_ts()}]   Warning: no live {BENCHMARK_TICKER} price — "
-              "benchmark comparison unavailable this run.")
-
     sections, records = [], []
     for r in results:
         key, title, meta = r["key"], r["title"], r["meta"]
@@ -1721,61 +1577,33 @@ def compute_and_render(results: list[dict], enrichment: dict, report_date: str) 
             amendment = detect_amendment(r, prec)
             prior_version = _to_int(prec.get("version"), 1)
             version = max(prior_version, _to_int(r.get("version"), 1))
-            # A reframe starts a new chapter of the same track record: the equity
-            # index keeps running, but we stamp when the current framing began so
-            # performance can be read per-framing as well as since inception.
+            # A reframe starts a new chapter of the same thesis: we stamp when
+            # the current framing began so it can be read per-framing.
             version_started = (report_date if amendment
                                else prec.get("version_started") or prec.get("inception_date")
                                or prior_date)
-            legs, weekly = compute_weekly_return(prec.get("holdings", []), enrichment)
-            # A watched thesis is never re-sized, so it carries the prior book —
-            # with every entry price re-based to today (see roll_holdings).
-            holdings = (roll_holdings(prec.get("holdings", []), enrichment)
-                        if r.get("carry_holdings") else r["holdings"])
-            prior_index = prec.get("equity_index") or 100.0
-            equity_index = prior_index * (1 + weekly) if weekly is not None else prior_index
             inception_date = prec.get("inception_date") or prior_date
             prior_conv = prec.get("conviction")
-            # Benchmark over the same span: prior report's benchmark price → now.
-            # Only advance the benchmark index when the equity index also advanced,
-            # so the two stay period-paired and comparable.
-            prior_bench = (prec.get("benchmark_price")
-                           if prec.get("benchmark_ticker") == BENCHMARK_TICKER else None)
-            bench_index = prec.get("benchmark_index") or 100.0
-            bench_weekly = (bench_now / prior_bench - 1.0
-                            if bench_now and prior_bench else None)
-            if weekly is not None and bench_weekly is not None:
-                bench_index *= 1 + bench_weekly
         else:
-            prior_date, legs, weekly = None, [], None
-            equity_index, inception_date, prior_conv = 100.0, report_date, None
-            bench_weekly, bench_index = None, 100.0
+            prior_date, inception_date, prior_conv = None, report_date, None
             amendment = None
             version = _to_int(r.get("version"), 1)
             version_started = report_date
-            holdings = [] if r.get("carry_holdings") else r["holdings"]
 
-        perf = render_performance_block(prior_date, legs, weekly, equity_index, inception_date,
-                                        bench_weekly, bench_index,
-                                        carried=bool(r.get("carry_holdings")))
-        conv_line = render_conviction_line(meta, prior_conv, amended=bool(amendment))
         banner = render_amendment_banner(amendment)
         if (r.get("status") or "active") == "watch":
-            badge = ("_◔ **Watch** — monitoring only. The prior book is marked to market "
-                     "but not re-sized, and no new names are suggested._")
+            badge = ("_◔ **Watch** — monitoring only; no new names are suggested._")
         elif r.get("mode") == "residual":
             badge = ("_⌕ **Residual** — the primary mispricing is treated as priced; this "
                      "pass looks for second-order effects that have not transmitted yet._")
         else:
             badge = ""
-        verdicts = (render_outcome_scorecard(meta["catalyst_outcomes"]) + "\n\n"
+        verdicts = (render_outcome_scorecard(meta["catalyst_outcomes"])
                     if meta["catalyst_outcomes"] else "")
-        sections.append(
-            f"## Thesis: {title}\n\n"
-            + (f"{badge}\n\n" if badge else "") + (f"{banner}\n\n" if banner else "")
-            + f"{conv_line}\n\n{verdicts}"
-            f"{r['rendered_analysis']}\n\n{r['portfolio_text']}\n\n{perf}"
-        )
+        parts = [f"## Thesis: {title}", render_conviction_line(meta, prior_conv),
+                 badge, banner, verdicts, r["rendered_analysis"],
+                 render_next_catalyst(meta["catalysts"], report_date)]
+        sections.append("\n\n".join(p for p in parts if p))
         records.append({
             "key": key, "title": title, "inception_date": inception_date,
             "status": r.get("status") or "active",
@@ -1784,29 +1612,18 @@ def compute_and_render(results: list[dict], enrichment: dict, report_date: str) 
             "conviction": meta["conviction"], "direction": meta["direction"],
             "conviction_note": meta["conviction_note"], "catalysts": meta["catalysts"],
             "catalyst_outcomes": meta["catalyst_outcomes"],
-            "holdings": holdings, "weekly_return": weekly,
-            "equity_index": round(equity_index, 4), "prior_report_date": prior_date,
-            "benchmark_ticker": BENCHMARK_TICKER,
-            "benchmark_price": round(bench_now, 4) if bench_now is not None else None,
-            "benchmark_index": round(bench_index, 4),
+            "prior_report_date": prior_date,
         })
     return sections, records
 
 
-def render_calibration_section(current_records: list[dict], report_date: str,
-                               scan_suggestions: list[dict] | None = None,
-                               enrichment: dict | None = None,
-                               alias_map: dict[str, str] | None = None,
-                               retired: list[dict] | None = None) -> str:
-    """Book-level ledger + conviction calibration, reading all past sidecars plus
-    this run's in-memory records. Calibration pairs conviction[T] with the realized
-    weekly_return[T+1] of the same thesis. When scan_suggestions is given (past
-    suggestions + current prices in enrichment), appends the scanner's track record.
-    `alias_map` (see build_alias_map) folds records written under a thesis's old
-    key into its current timeline, so a rename keeps one continuous history.
-    `retired` moves those theses out of the live ledger into a closed table with
-    their final numbers — retiring a thesis should read as an arc that finished,
-    not as a row that quietly stopped moving."""
+def render_catalyst_resolutions(current_records: list[dict], report_date: str,
+                                alias_map: dict[str, str] | None = None) -> str | None:
+    """`## Catalyst resolutions`: the structured verdicts on past-due catalysts
+    across all history (all past sidecars plus this run's in-memory records).
+    `alias_map` (see build_alias_map) folds records written under a thesis's
+    old key into its current timeline, so a rename keeps one continuous history.
+    Returns None when no catalyst has been scored yet."""
     amap = alias_map or {}
     timeline: dict[str, list[tuple[str, dict]]] = {}
 
@@ -1827,43 +1644,9 @@ def render_calibration_section(current_records: list[dict], report_date: str,
     for items in timeline.values():
         items.sort(key=lambda t: t[0])
 
-    retired_by_key = {r["id"]: r for r in (retired or []) if r.get("id")}
-    ledger, closed = [], []
-    for k, items in sorted(timeline.items()):
-        _, rec = items[-1]
-        wk, eq = rec.get("weekly_return"), rec.get("equity_index")
-        bi = rec.get("benchmark_index")
-        wk_s = f"{wk * 100:+.1f}%" if isinstance(wk, (int, float)) else "—"
-        si_s = f"{eq - 100:+.1f}%" if isinstance(eq, (int, float)) else "—"
-        rel_s = (f"{eq - bi:+.1f} pp"
-                 if isinstance(eq, (int, float)) and isinstance(bi, (int, float)) else "—")
-        conv = rec.get("conviction")
-        if k in retired_by_key:
-            rt = retired_by_key.pop(k)
-            closed.append(f"| {_md_cell(rt.get('title') or rec.get('title', k))} | "
-                          f"{rt.get('retired_on') or '—'} | {si_s} | {rel_s} | "
-                          f"{_md_cell(rt.get('retired_note') or '') or '—'} |")
-        else:
-            ledger.append(f"| {rec.get('title', k)} | {rec.get('status') or 'active'} | "
-                          f"{conv if conv is not None else '—'}/5 | "
-                          f"{wk_s} | {si_s} | {rel_s} |")
-    # Retired before ever being tracked — still worth showing as closed.
-    for rid, rt in retired_by_key.items():
-        closed.append(f"| {_md_cell(rt.get('title') or rid)} | {rt.get('retired_on') or '—'} "
-                      f"| — | — | {_md_cell(rt.get('retired_note') or '') or '—'} |")
-
-    buckets: dict[int, list[float]] = {c: [] for c in range(1, 6)}
-    pairs = 0
-    for items in timeline.values():
-        for (_, r0), (_, r1) in zip(items, items[1:]):
-            c, ret = r0.get("conviction"), r1.get("weekly_return")
-            if isinstance(c, int) and c in buckets and isinstance(ret, (int, float)):
-                buckets[c].append(ret)
-                pairs += 1
-
-    # Catalyst resolutions across all history. A verdict can be re-reported in a
-    # later week (the model re-assessing); dedup on (thesis, event date, slugged
-    # event text) keeps the latest verdict since reports are walked in date order.
+    # A verdict can be re-reported in a later week (the model re-assessing);
+    # dedup on (thesis, event date, slugged event text) keeps the latest verdict
+    # since reports are walked in date order.
     resolutions: dict[tuple, dict] = {}
     for k, items in timeline.items():
         # Label every verdict with the thesis's CURRENT title — a rename must not
@@ -1874,76 +1657,24 @@ def render_calibration_section(current_records: list[dict], report_date: str,
             for o in (rec.get("catalyst_outcomes") or []):
                 dedup = (k, o.get("date", ""), thesis_key(o.get("what", ""))[:40])
                 resolutions[dedup] = {"thesis": current_title, "reported": d, **o}
-
-    out = ["## Conviction Calibration & Ledger", "",
-           "_Educational backtest of the hypothetical mock portfolios — not financial advice._", "",
-           "### Ledger (latest per thesis)", "",
-           f"| Thesis | Status | Conviction | Last weekly return | Since inception "
-           f"| vs {BENCHMARK_TICKER} |",
-           "|--------|--------|-----------|--------------------|-----------------|--------|"]
-    out += ledger or ["| _no theses tracked yet_ | — | — | — | — | — |"]
-    if closed:
-        out += ["", "### Closed theses", "",
-                "_Retired from the book — final numbers, kept so the record stays honest._", "",
-                f"| Thesis | Retired | Final since inception | vs {BENCHMARK_TICKER} | Why |",
-                "|--------|---------|-----------------------|--------|-----|"]
-        out += closed
-    out += ["", "### Conviction calibration", ""]
-    if pairs < CALIBRATION_MIN_PAIRS:
-        out.append(f"_Insufficient history to assess calibration ({pairs}/{CALIBRATION_MIN_PAIRS} "
-                   "conviction→return pairs). Builds up as more weekly reports accrue._")
-    else:
-        out += ["Average *subsequent-week* return of the prior portfolio, bucketed by the "
-                "conviction recorded the week before:", "",
-                "| Conviction | Avg next-week return | Samples |",
-                "|-----------|----------------------|---------|"]
-        for c in range(5, 0, -1):
-            vals = buckets[c]
-            if vals:
-                out.append(f"| {c}/5 | {sum(vals) / len(vals) * 100:+.1f}% | {len(vals)} |")
-        out.append(f"\n_Based on {pairs} conviction→return pairs across {len(timeline)} theses._")
-
-    out += ["", "### Catalyst resolutions", ""]
     if not resolutions:
-        out.append("_No flagged catalysts have come due yet — verdicts accrue as catalyst dates pass._")
-    else:
-        res = sorted(resolutions.values(), key=lambda r: r.get("date", ""), reverse=True)
-        counts = Counter(r["outcome"] for r in res)
-        decided = counts["for"] + counts["against"] + counts["mixed"]
-        rate = (f" — **{counts['for'] / decided * 100:.0f}%** broke the thesis's way"
-                if decided else "")
-        out += [f"{len(res)} verdict(s): {counts['for']} for · {counts['against']} against · "
-                f"{counts['mixed']} mixed · {counts['pending']} pending{rate}", "",
-                "| Event date | Thesis | Catalyst | Outcome | What happened |",
-                "|-----------|--------|----------|---------|---------------|"]
-        for r in res[:12]:
-            out.append(f"| {r.get('date', '—')} | {_md_cell(r['thesis'])} | {_md_cell(r['what'])} | "
-                       f"{r['outcome']} | {_md_cell(r['note']) or '—'} |")
-        if len(res) > 12:
-            out.append(f"\n_…and {len(res) - 12} earlier verdicts._")
+        return None
 
-    if scan_suggestions is not None:
-        out += ["", "### New-thesis scan track record", ""]
-        if not scan_suggestions:
-            out.append("_No prior scan suggestions tracked yet — each weekly scan's ideas "
-                       "are recorded and marked to market from here on._")
-        else:
-            out += ["_Equal-weight basket of each past suggestion's tickers, marked from "
-                    "the suggestion date to now — a track record for the scanner, not advice._", "",
-                    "| Suggested | Idea | Basket since | Priced |",
-                    "|-----------|------|--------------|--------|"]
-            newest_first = sorted(scan_suggestions, key=lambda s: s.get("date", ""), reverse=True)
-            for s in newest_first[:15]:
-                rets = []
-                for t, p0 in (s.get("prices") or {}).items():
-                    info = (enrichment or {}).get(t)
-                    if _is_priced(info) and p0:
-                        rets.append(info["price"] / p0 - 1.0)
-                basket = f"{sum(rets) / len(rets) * 100:+.1f}%" if rets else "—"
-                out.append(f"| {s.get('date', '—')} | {_md_cell(s.get('title', ''))} | {basket} | "
-                           f"{len(rets)}/{len(s.get('tickers') or [])} |")
-            if len(newest_first) > 15:
-                out.append(f"\n_…and {len(newest_first) - 15} earlier suggestions._")
+    res = sorted(resolutions.values(), key=lambda r: r.get("date", ""), reverse=True)
+    counts = Counter(r["outcome"] for r in res)
+    decided = counts["for"] + counts["against"] + counts["mixed"]
+    rate = (f" — **{counts['for'] / decided * 100:.0f}%** broke the thesis's way"
+            if decided else "")
+    out = ["## Catalyst resolutions", "",
+           f"{len(res)} verdict(s): {counts['for']} for · {counts['against']} against · "
+           f"{counts['mixed']} mixed · {counts['pending']} pending{rate}", "",
+           "| Event date | Thesis | Catalyst | Outcome | What happened |",
+           "|-----------|--------|----------|---------|---------------|"]
+    for r in res[:12]:
+        out.append(f"| {r.get('date', '—')} | {_md_cell(r['thesis'])} | {_md_cell(r['what'])} | "
+                   f"{r['outcome']} | {_md_cell(r['note']) or '—'} |")
+    if len(res) > 12:
+        out.append(f"\n_…and {len(res) - 12} earlier verdicts._")
     return "\n".join(out)
 
 
@@ -1985,10 +1716,10 @@ def deliver_to_obsidian(report_date: str, report_text: str) -> None:
 # Topics are non-investment subjects the user keeps an eye on. Each active topic
 # costs ONE web-enabled Claude call per week and renders as a terse, picky
 # "What changed this week" list plus a "Sources & detail" section. They have no
-# portfolio, no tickers and no enrichment — extract_tickers_from_response must
-# never be applied to topic output — and the investment Strategy Context is
-# deliberately NOT part of their prompt. Their history lives in the sidecar's
-# separate top-level "topics" key, which the thesis ledger never reads.
+# tickers and no enrichment — extract_tickers_from_response must never be
+# applied to topic output — and the investment Strategy Context is deliberately
+# NOT part of their prompt. Their history lives in the sidecar's separate
+# top-level "topics" key, which the thesis records never read.
 
 TOPIC_WINDOW_DAYS = 7
 TOPIC_NO_UPDATES = "No real updates."
@@ -2218,22 +1949,14 @@ def research_topic(topic: dict, allow_web: bool, report_date: str) -> dict:
 
 # ── Main flow ───────────────────────────────────────────────────────────────
 
-def build_portfolio_section(strategy_preamble: str, thesis: dict, analysis_text: str,
-                            enrichment: dict) -> str:
-    """Pass 2: build the price-grounded portfolio / scenario / trigger section from the
-    pass-1 analysis and freshly enriched prices. Returns a placeholder (no Claude call)
-    when nothing priced, so a thesis with all-bad tickers still renders cleanly."""
-    priced = sum(1 for info in enrichment.values() if _is_priced(info))
-    if not priced:
-        return ("### Mock Portfolio\n\n"
-                "> ⚠ No live prices were available for the suggested tickers, so a "
-                "price-grounded portfolio could not be built this run.")
-    print(f"[{_ts()}]   Pass 2: sizing portfolio from {priced} priced ticker(s)")
-    price_table = format_enrichment_table(enrichment)
-    return call_claude(
-        build_portfolio_prompt(strategy_preamble, thesis, analysis_text, price_table),
-        allow_web=False,
-    )
+SUGGESTIONS_HEADING = "## Research suggestions"
+
+
+def render_suggestions_section(response: str) -> str:
+    """The suggestions response as a report section. The model is asked to open
+    with the `## Research suggestions` heading; if it did not, add it."""
+    text = (response or "").strip()
+    return text if text.startswith("## ") else f"{SUGGESTIONS_HEADING}\n\n{text}"
 
 
 def run(args: argparse.Namespace) -> str:
@@ -2250,6 +1973,9 @@ def run(args: argparse.Namespace) -> str:
 
     print(f"[{_ts()}] Parsing {theses_path.name}...")
     preamble, theses, topics = parse_research_file(theses_path)
+    # The suggestions pass should know what is being followed even when this
+    # run skips researching the topics.
+    followed_topics = [t for t in topics if t["status"] != "retired"]
     if getattr(args, "skip_topics", False):
         topics = []
     print(f"[{_ts()}] Found {len(theses)} thesis/theses, {len(topics)} topic(s), "
@@ -2265,21 +1991,18 @@ def run(args: argparse.Namespace) -> str:
         print(f"[{_ts()}] Filter matched {len(theses)} thesis/theses, {len(topics)} topic(s).")
 
     # Retired theses cost nothing: no prompt, no prices, no sidecar record. They
-    # surface only as a closed row in the ledger and as history the scan knows about.
+    # surface only as history the suggestions pass knows about.
     retired = [t for t in theses if t["status"] == "retired"]
     live = [t for t in theses if t["status"] != "retired"]
     if retired:
-        print(f"[{_ts()}] {len(retired)} retired thesis/theses — closed out, "
-              "reported in the ledger only.")
+        print(f"[{_ts()}] {len(retired)} retired thesis/theses — skipped.")
     on_watch_count = sum(1 for t in live if t["status"] == "watch")
     if on_watch_count:
-        print(f"[{_ts()}] {on_watch_count} thesis/theses on watch — status check only, "
-              "no portfolio pass.")
+        print(f"[{_ts()}] {on_watch_count} thesis/theses on watch — status check only.")
 
     allow_web = not args.no_web
     report_date = date.today().isoformat()
     results: list[dict] = []
-    combined_enrichment: dict = {}
 
     for i, thesis in enumerate(live, 1):
         key = thesis["id"]
@@ -2303,38 +2026,26 @@ def run(args: argparse.Namespace) -> str:
             build_prompt(preamble, thesis, allow_web, prior_context, past_cats),
             allow_web=allow_web)
         meta, analysis = split_meta_block(analysis_raw)
-        # A watched thesis suggests no new names; only its carried book is priced.
+        # A watched thesis suggests no new names, so there is nothing to price.
         tickers = [] if on_watch else extract_tickers_from_response(analysis)
         warn_spent_suggestions(thesis, tickers)
-        prior_tickers = [h["ticker"] for h in (prior[1].get("holdings") if prior else [])
-                         if not h.get("is_option")]
-        enrichment = enrich_tickers(tickers + prior_tickers)
-        combined_enrichment.update(enrichment)
-        rendered = replace_yaml_blocks_with_tables(analysis, enrichment)
-        portfolio = (WATCH_PORTFOLIO_NOTE if on_watch
-                     else build_portfolio_section(preamble, thesis, analysis, enrichment))
+        enrichment = enrich_tickers(tickers)
         results.append({
             "key": key, "keys": resolve_keys(thesis),
             "title": thesis["title"], "meta": normalize_meta(meta),
             "version": thesis["version"], "amendments": thesis["amendments"],
             "status": thesis["status"], "mode": thesis["mode"],
-            "carry_holdings": on_watch,
-            "holdings": [] if on_watch else parse_portfolio_table(portfolio),
-            "rendered_analysis": rendered, "portfolio_text": portfolio,
+            "rendered_analysis": render_names_to_watch(analysis, enrichment),
         })
 
-    # Research topics: one web call each, no tickers/enrichment/portfolio.
+    # Research topics: one web call each, no tickers or enrichment.
     live_topics = [t for t in topics if t["status"] != "retired"]
     topic_results: list[dict] = []
     for i, topic in enumerate(live_topics, 1):
         print(f"[{_ts()}] [{i}/{len(live_topics)}] Topic: {topic['title']!r}")
         topic_results.append(research_topic(topic, allow_web, report_date))
 
-    # Benchmark for performance comparison — enrich it unless a thesis already did.
-    if not _is_priced(combined_enrichment.get(BENCHMARK_TICKER)):
-        combined_enrichment.update(enrich_tickers([BENCHMARK_TICKER]))
-
-    sections, records = compute_and_render(results, combined_enrichment, report_date)
+    sections, records = compute_and_render(results, report_date)
     calendar = render_catalyst_calendar(records, report_date)
     if calendar:
         sections.insert(0, calendar)
@@ -2342,28 +2053,18 @@ def run(args: argparse.Namespace) -> str:
     if updates:
         sections.insert(0, updates)
 
-    prior_suggestions = load_scan_suggestions(report_date)
-
     scan_records: list[dict] = []
     if not args.skip_new_thesis_scan and not args.thesis:
-        print(f"[{_ts()}] Running new-thesis scan...")
-        prompt = build_new_thesis_prompt(preamble, [t["title"] for t in live], allow_web,
-                                         prior_suggestions, retired)
+        print(f"[{_ts()}] Running research suggestions...")
+        prompt = build_suggestions_prompt(preamble, live, followed_topics, allow_web,
+                                          load_scan_suggestions(report_date), retired)
         response = call_claude(prompt, allow_web=allow_web)
-        scan_enrichment = enrich_tickers(extract_tickers_from_response(response))
-        sections.append(replace_yaml_blocks_with_tables(response, scan_enrichment))
-        scan_records = build_suggestion_records(parse_scan_suggestions(response),
-                                                scan_enrichment, report_date)
+        sections.append(render_suggestions_section(response))
+        scan_records = build_suggestion_records(parse_scan_suggestions(response), report_date)
 
-    # Mark past scan suggestions to current prices for the track record.
-    sugg_missing = sorted({t for s in prior_suggestions for t in (s.get("tickers") or [])
-                           if not _is_priced(combined_enrichment.get(t))})
-    if sugg_missing:
-        combined_enrichment.update(enrich_tickers(sugg_missing))
-
-    sections.append(render_calibration_section(records, report_date,
-                                               prior_suggestions, combined_enrichment,
-                                               build_alias_map(theses), retired))
+    resolutions = render_catalyst_resolutions(records, report_date, build_alias_map(theses))
+    if resolutions:
+        sections.append(resolutions)
 
     header = (f"# Weekly Research — {report_date}\n\n"
               f"_Generated {datetime.now(ET).strftime('%Y-%m-%d %H:%M %Z')} from {theses_path.name}_\n"
@@ -2400,7 +2101,7 @@ def _ts() -> str:
 #   --research-next : research the next pending unit (one Claude call), persist
 #   --assemble      : stitch all researched units into the Monday report
 #
-# A "unit" is one thesis, or the final new-thesis scan. The manifest snapshots
+# A "unit" is one thesis, one topic, or the final research-suggestions pass. The manifest snapshots
 # theses.md at batch creation, so editing theses.md mid-weekend can't corrupt
 # an in-progress batch.
 
@@ -2434,14 +2135,15 @@ def save_manifest(path: Path, manifest: dict) -> None:
     _write_json_atomic(path, manifest)
 
 
-THESIS_KINDS = ("thesis", "watch")   # units that carry a thesis, vs the scan
+THESIS_KINDS = ("thesis", "watch")   # units that carry a thesis, vs topics and the suggestions pass
 
 
 def create_manifest(theses_path: Path, monday: date, include_topics: bool = True) -> dict:
-    """Build a fresh batch manifest from theses.md. The new-thesis scan is
-    always appended as the final unit so it runs after the user's own theses.
-    Retired theses get no unit at all — they cost no Claude call and are carried
-    on the manifest only so the ledger and the scan still know about them."""
+    """Build a fresh batch manifest from theses.md. The research-suggestions
+    pass (kind "scan") is always appended as the final unit so it runs after the
+    user's own theses and topics. Retired theses get no unit at all — they cost
+    no Claude call and are carried on the manifest only so the suggestions pass
+    still knows about them."""
     preamble, theses, topics = parse_research_file(theses_path)
     units = []
     for i, t in enumerate([x for x in theses if x["status"] != "retired"], 1):
@@ -2458,12 +2160,11 @@ def create_manifest(theses_path: Path, monday: date, include_topics: bool = True
             "attempts": 0,
             "last_error": None,
             "raw_response": None,        # legacy single-pass field; unused for theses now
-            "analysis_response": None,   # pass 1: steel-man/devil's/indexes/stocks/notes
-            "portfolio_response": None,  # pass 2: price-grounded portfolio/scenario/triggers
+            "analysis_response": None,   # for/against/indexes/stocks/notes + metadata block
             "researched_at": None,
         })
     # Topics are their own unit kind (NOT in THESIS_KINDS): one web call each,
-    # raw response stored, no portfolio pass and no tickers. Retired ones get no unit.
+    # raw response stored, no tickers. Retired ones get no unit.
     live_topics = [x for x in topics if x["status"] != "retired"] if include_topics else []
     for i, t in enumerate(live_topics, 1):
         units.append({
@@ -2569,7 +2270,7 @@ def run_research_next(args: argparse.Namespace) -> None:
         return
 
     allow_web = not args.no_web
-    label = unit["title"] or "new-thesis scan"
+    label = unit["title"] or "research suggestions"
     print(f"[{_ts()}] Researching {unit['id']}: {label!r} "
           f"(attempt {unit['attempts'] + 1}/{MAX_ATTEMPTS})")
 
@@ -2578,10 +2279,8 @@ def run_research_next(args: argparse.Namespace) -> None:
     report_date = manifest["batch_date"]
     try:
         if unit["kind"] in THESIS_KINDS:
-            # In-slot two-pass with week-over-week continuity:
-            #   prior context → research (web) → enrich → price-grounded portfolio.
-            # A watched thesis stops after the first pass — it is marked to market
-            # at assembly and never re-sized, so there is nothing to price here.
+            # One call with week-over-week continuity; tickers are priced at
+            # assembly so the whole batch shares one price snapshot.
             watching = unit["kind"] == "watch"
             thesis = unit_thesis(unit)
             prior = load_prior_state(resolve_keys(thesis), report_date)
@@ -2593,18 +2292,10 @@ def run_research_next(args: argparse.Namespace) -> None:
             analysis_raw = call_claude(
                 build_prompt(preamble, thesis, allow_web, prior_context, past_cats),
                 allow_web=allow_web)
-            _, analysis = split_meta_block(analysis_raw)
-            if watching:
-                portfolio = WATCH_PORTFOLIO_NOTE
-            else:
-                tickers = extract_tickers_from_response(analysis)
-                warn_spent_suggestions(thesis, tickers)
-                prior_tickers = [h["ticker"] for h in (prior[1].get("holdings") if prior else [])
-                                 if not h.get("is_option")]
-                enrichment = enrich_tickers(tickers + prior_tickers)
-                portfolio = build_portfolio_section(preamble, thesis, analysis, enrichment)
+            if not watching:
+                _, analysis = split_meta_block(analysis_raw)
+                warn_spent_suggestions(thesis, extract_tickers_from_response(analysis))
             unit["analysis_response"] = analysis_raw   # raw (incl. meta block); assemble re-splits
-            unit["portfolio_response"] = portfolio
         elif unit["kind"] == "topic":
             topic = unit_topic(unit)
             prior = load_prior_topic(resolve_keys(topic), report_date)
@@ -2612,11 +2303,12 @@ def run_research_next(args: argparse.Namespace) -> None:
                 build_topic_prompt(topic, allow_web, report_date, prior),
                 allow_web=allow_web)
         else:
-            existing = [u["title"] for u in manifest["units"] if u["kind"] in THESIS_KINDS]
+            tracked = [unit_thesis(u) for u in manifest["units"] if u["kind"] in THESIS_KINDS]
+            followed = [unit_topic(u) for u in manifest["units"] if u["kind"] == "topic"]
             unit["raw_response"] = call_claude(
-                build_new_thesis_prompt(preamble, existing, allow_web,
-                                        load_scan_suggestions(report_date),
-                                        manifest.get("retired")),
+                build_suggestions_prompt(preamble, tracked, followed, allow_web,
+                                         load_scan_suggestions(report_date),
+                                         manifest.get("retired")),
                 allow_web=allow_web)
     except AuthError as e:
         # Global auth failure, not this thesis's fault — undo the attempt bump so
@@ -2645,7 +2337,7 @@ def run_research_next(args: argparse.Namespace) -> None:
     remaining = sum(1 for u in manifest["units"] if u["status"] == "pending")
     print(f"[{_ts()}] {unit['id']} done. {remaining} unit(s) still pending.")
 
-    # The new-thesis scan is always the last unit, so finishing the batch means
+    # The suggestions pass is always the last unit, so finishing the batch means
     # the whole report is ready. Assemble immediately rather than waiting for the
     # Monday task — a 2-thesis book is done Saturday evening. (Monday stays a
     # fallback for batches a weekend slot never managed to complete.)
@@ -2677,28 +2369,17 @@ def run_assemble(args: argparse.Namespace) -> None:
 
     report_date = manifest["batch_date"]
 
-    # Pass A — parse stored responses and gather every ticker (current + prior
-    # holdings + scan) so the whole batch shares one Monday price snapshot.
+    # Pass A — parse stored responses and gather every thesis ticker so the
+    # whole batch shares one Monday price snapshot. (A unit file written before
+    # the second pass was removed may still carry a `portfolio_response`; it is
+    # simply never read.)
     all_tickers: list[str] = []
     parsed: dict[str, dict] = {}
     for u in done:
         if u["kind"] in THESIS_KINDS:
             meta, cleaned = split_meta_block(u.get("analysis_response") or u.get("raw_response") or "")
-            prior = load_prior_state(resolve_keys(unit_thesis(u)), report_date)
-            parsed[u["id"]] = {
-                "meta": meta, "cleaned": cleaned,
-                "holdings": parse_portfolio_table(u.get("portfolio_response") or ""), "prior": prior,
-            }
+            parsed[u["id"]] = {"meta": meta, "cleaned": cleaned}
             all_tickers += extract_tickers_from_response(cleaned)
-            all_tickers += [h["ticker"] for h in (prior[1].get("holdings") if prior else [])
-                            if not h.get("is_option")]
-        elif u["kind"] == "topic":
-            continue   # topics carry no tickers — never run extraction on their output
-        else:
-            all_tickers += extract_tickers_from_response(u.get("raw_response") or "")
-    all_tickers.append(BENCHMARK_TICKER)  # benchmark shares the same price snapshot
-    prior_suggestions = load_scan_suggestions(report_date)
-    all_tickers += [t for s in prior_suggestions for t in (s.get("tickers") or [])]
     enrichment = enrich_tickers(all_tickers)
 
     # Pass B — normalize done thesis units (unit order) and render their sections.
@@ -2706,23 +2387,16 @@ def run_assemble(args: argparse.Namespace) -> None:
     for u in units:
         if u["status"] == "done" and u["kind"] in THESIS_KINDS:
             p = parsed[u["id"]]
-            watching = u["kind"] == "watch"
-            portfolio = u.get("portfolio_response") or ""
-            if u.get("researched_at") and not watching:
-                portfolio = f"_Portfolio priced as of {u['researched_at']}._\n\n{portfolio}"
             ut = unit_thesis(u)
             results.append({
                 "unit_id": u["id"], "key": ut["id"],
                 "keys": resolve_keys(ut), "title": u["title"],
                 "version": ut["version"], "amendments": ut["amendments"],
                 "status": ut["status"], "mode": ut["mode"],
-                "carry_holdings": watching,
                 "meta": normalize_meta(p["meta"]),
-                "holdings": [] if watching else p["holdings"],
-                "rendered_analysis": replace_yaml_blocks_with_tables(p["cleaned"], enrichment),
-                "portfolio_text": portfolio,
+                "rendered_analysis": render_names_to_watch(p["cleaned"], enrichment),
             })
-    thesis_sections, records = compute_and_render(results, enrichment, report_date)
+    thesis_sections, records = compute_and_render(results, report_date)
     sec_by_id = {r["unit_id"]: s for r, s in zip(results, thesis_sections)}
 
     # Pass C — stitch in unit order, weaving placeholders + scan back in.
@@ -2743,16 +2417,15 @@ def run_assemble(args: argparse.Namespace) -> None:
                 sections.append(sec_by_id[u["id"]])
             else:
                 raw = u.get("raw_response") or ""
-                sections.append(replace_yaml_blocks_with_tables(raw, enrichment))
-                scan_records = build_suggestion_records(parse_scan_suggestions(raw),
-                                                        enrichment, report_date)
+                sections.append(render_suggestions_section(raw))
+                scan_records = build_suggestion_records(parse_scan_suggestions(raw), report_date)
         else:
             err = f" Last error: {u['last_error']}" if u.get("last_error") else ""
             placeholder = f"> ⚠ Not researched this batch — {u['attempts']} attempt(s).{err}"
             if u["kind"] in THESIS_KINDS:
                 sections.append(f"## Thesis: {u['title']}\n\n{placeholder}")
             else:
-                sections.append(f"## Suggested new theses\n\n{placeholder}")
+                sections.append(f"{SUGGESTIONS_HEADING}\n\n{placeholder}")
 
     calendar = render_catalyst_calendar(records, report_date)
     if calendar:
@@ -2762,11 +2435,12 @@ def run_assemble(args: argparse.Namespace) -> None:
         sections.insert(0, updates)
 
     retired = manifest.get("retired") or []
-    sections.append(render_calibration_section(
-        records, report_date, prior_suggestions, enrichment,
+    resolutions = render_catalyst_resolutions(
+        records, report_date,
         build_alias_map([unit_thesis(u) for u in units if u["kind"] in THESIS_KINDS]
-                        + retired),
-        retired))
+                        + retired))
+    if resolutions:
+        sections.append(resolutions)
 
     header = (f"# Weekly Research — {report_date}\n\n"
               f"_Weekend batch assembled {datetime.now(ET).strftime('%Y-%m-%d %H:%M %Z')} "
@@ -2814,7 +2488,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Thesis-Based Market Research Agent")
     parser.add_argument("--theses", help="Path to theses Markdown file (default: theses.md)")
     parser.add_argument("--thesis", help="Run only theses whose title contains this substring (case-insensitive)")
-    parser.add_argument("--skip-new-thesis-scan", action="store_true", help="Skip the closing 'suggest new theses' pass")
+    parser.add_argument("--skip-new-thesis-scan", action="store_true", help="Skip the closing 'research suggestions' pass")
     parser.add_argument("--skip-topics", action="store_true", help="Skip research topics (`## Topic:` sections)")
     parser.add_argument("--test", action="store_true", help="Print report, don't save")
     parser.add_argument("--no-web", action="store_true", help="Disable WebSearch/WebFetch (faster, shallower)")
