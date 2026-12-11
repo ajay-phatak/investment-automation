@@ -337,3 +337,114 @@ def test_full_run_researches_topics_and_filter_and_skip(batch_env, monkeypatch, 
     report = tr.run(_run_args(args.theses, thesis="battery", test=True))
     assert "### Battery tech" in report and "## Thesis: Only thesis" not in report
     assert len(calls) == 1
+
+
+# ── assembling the slim report, including pre-slim unit files ──────────────
+
+OLD_UNIT_ANALYSIS = (
+    "### Steel man (best arguments FOR the thesis)\n- strong\n\n"
+    "### Devil's advocate (best arguments AGAINST the thesis)\n- weak\n\n"
+    "### Indexes\n\n```yaml\nupside: [SMH]\ndownside: []\n```\n\n"
+    "### Notes\n**SMH**: semis ride the cycle.\n\n"
+    "```yaml\nconviction: 4\ndirection: up\nconviction_note: \"firming\"\n"
+    "catalysts:\n  - {date: 2026-07-15, what: \"earnings\"}\n```\n")
+
+OLD_UNIT_PORTFOLIO = (
+    "### Mock Portfolio (~$5,000 hypothetical)\n\n"
+    "| Ticker | Role | Shares | Price | Allocation | Weight | Rationale |\n"
+    "|---|---|---|---|---|---|---|\n| SMH | core | 20 | $250.00 | $5,000 | 100% | anchor |\n\n"
+    "### Scenario Matrix\n| a | b | c |\n|---|---|---|\n\n### Trigger Logic\nAdd on dips.\n")
+
+SUGGESTIONS_RESPONSE = (
+    "## Research suggestions\n\n### Topic: Fusion pilots\n\n**Why you'd care:** x\n\n"
+    "**Why now:** y\n\n```markdown\n## Topic: Fusion pilots\n\n```yaml\nid: fusion\n"
+    "status: active\n```\n\nWatch confinement results.\n```\n")
+
+
+def test_assemble_ignores_portfolio_response_from_an_old_unit_file(batch_env, monkeypatch):
+    reports, args = batch_env
+    monkeypatch.setattr(tr, "enrich_tickers", lambda tickers: {
+        "SMH": {"price": 250.0, "low_52w": 150.0, "high_52w": 260.0, "chg_1w": 0.031}})
+    m = tr.create_manifest(Path_(args.theses), tr.date(2026, 6, 15))
+    for u in m["units"]:
+        u["status"], u["researched_at"] = "done", "2026-06-13T10:00:00-04:00"
+        if u["kind"] == "thesis":
+            u["analysis_response"] = OLD_UNIT_ANALYSIS
+            u["portfolio_response"] = OLD_UNIT_PORTFOLIO      # written by the old two-pass flow
+        elif u["kind"] == "topic":
+            u["raw_response"] = TOPIC_RESPONSE
+        else:
+            u["raw_response"] = SUGGESTIONS_RESPONSE
+    tr.save_manifest(tr.manifest_path(tr.date(2026, 6, 15)), m)
+
+    tr.run_assemble(args)
+
+    report = (reports / "2026-06-15_research.md").read_text(encoding="utf-8")
+    for gone in ("Mock Portfolio", "Scenario Matrix", "Trigger Logic", "Portfolio performance",
+                 "Calibration"):
+        assert gone not in report
+    # thesis section: conviction under the heading, names table, next catalyst last
+    sec = report.split("## Thesis: Only thesis\n\n")[1].split("\n\n---")[0]
+    assert sec.startswith("**Conviction 4/5** — firming")
+    assert "| SMH | up | $250.00 | +3.1% | semis ride the cycle. |" in sec
+    assert sec.rstrip().endswith("**Next catalyst:** 2026-07-15 — earnings")
+    assert report.index("## Thesis: Only thesis") < report.index("## Research suggestions")
+
+    side = json.loads((reports / "2026-06-15_research.json").read_text(encoding="utf-8"))
+    assert "holdings" not in side["theses"][0] and "equity_index" not in side["theses"][0]
+    assert side["scan_suggestions"] == [
+        {"key": "fusion-pilots", "title": "Fusion pilots", "kind": "topic",
+         "date": "2026-06-15"}]
+
+
+def test_unfinished_suggestions_unit_gets_the_new_heading(batch_env):
+    reports, args = batch_env
+    m = tr.create_manifest(Path_(args.theses), tr.date(2026, 6, 15))
+    tr.save_manifest(tr.manifest_path(tr.date(2026, 6, 15)), m)
+    tr.run_assemble(args)
+    report = (reports / "2026-06-15_research.md").read_text(encoding="utf-8")
+    assert "## Research suggestions\n\n> ⚠ Not researched this batch" in report
+    assert "Suggested new theses" not in report
+
+
+def test_suggestions_prompt_for_a_batch_sees_theses_and_topics(batch_env, monkeypatch):
+    reports, args = batch_env
+    prompts = []
+
+    def fake_claude(prompt, allow_web=True):
+        prompts.append(prompt)
+        if "TOPIC: Battery tech" in prompt:
+            return TOPIC_RESPONSE
+        if "## Research suggestions" in prompt:
+            return SUGGESTIONS_RESPONSE
+        return "### For\n- x\n\n```yaml\nconviction: 3\n```\n"
+
+    monkeypatch.setattr(tr, "call_claude", fake_claude)
+    for _ in range(3):
+        tr.run_research_next(args)
+    suggest = prompts[-1]
+    assert "- Only thesis — Body." in suggest
+    assert "- Battery tech — Care." in suggest
+
+
+def test_full_run_makes_one_call_per_thesis_plus_suggestions(batch_env, monkeypatch):
+    reports, args = batch_env
+    calls = []
+    monkeypatch.setattr(tr, "enrich_tickers", lambda tickers: {
+        t: {"price": 10.0, "low_52w": 5.0, "high_52w": 12.0, "chg_1w": 0.01} for t in tickers})
+
+    def fake_claude(prompt, allow_web=True):
+        calls.append(prompt)
+        if "TOPIC: Battery tech" in prompt:
+            return TOPIC_RESPONSE
+        if "## Research suggestions" in prompt:
+            return SUGGESTIONS_RESPONSE
+        return OLD_UNIT_ANALYSIS
+
+    monkeypatch.setattr(tr, "call_claude", fake_claude)
+    report = tr.run(_run_args(args.theses, skip_new_thesis_scan=False, test=True))
+    assert len(calls) == 3                                # thesis, topic, suggestions
+    assert "- Battery tech — Care." in calls[-1]          # topics reach the suggestions pass
+    assert "| SMH | up | $10.00 | +1.0% | semis ride the cycle. |" in report
+    assert report.rstrip().endswith("Watch confinement results.\n```")  # suggestions last
+    assert "Portfolio" not in report
