@@ -208,6 +208,7 @@ either kind):
 id: solid-state-batteries   # optional; stable identity, same semantics as theses
 aliases: []
 status: active              # active | retired
+mode: standard              # standard | listings (see below)
 ```
 
 What you care about in this subject, what counts as meaningful, sources you trust.
@@ -242,6 +243,18 @@ What you care about in this subject, what counts as meaningful, sources you trus
 - **Cost.** One web-enabled Claude call per active topic per week. A failed call
   shows a short "research failed this week" note and (in batch mode) is retried
   like any other unit.
+- **Listings mode.** Add `mode: listings` to a topic's yaml block when you are shopping
+  rather than following news (e.g. an apartment search). Instead of "what was published
+  this week", the call returns things you can follow up on now:
+  - *Listings to follow up on*: units currently on the market that fit your criteria,
+    however long they have been listed, with price, $/sq ft, monthly costs, a direct
+    link, and what still needs asking. `Unverified` means the page couldn't be confirmed
+    as live.
+  - *New buildings to watch*: developments selling now, launching soon, or planned.
+
+  The shortlist lives in the sidecar and is rechecked weekly, so entries are tagged new,
+  price cut/raised, or off the list. A tracked unit that goes unchecked two weeks running
+  is dropped. Put your must-haves and any sites worth searching in the topic body.
 - `--skip-topics` omits topics; `--thesis "substr"` filters topics by title too.
 
 ## Usage
