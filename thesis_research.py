@@ -509,7 +509,8 @@ def _parse_amendments(region: str) -> list[dict]:
     return out
 
 
-def parse_thesis_control(body: str) -> tuple[dict, str, list[dict]]:
+def parse_thesis_control(body: str, modes: set[str] = THESIS_MODES,
+                         ) -> tuple[dict, str, list[dict]]:
     """Split a raw thesis body into (control, clean_body, amendments).
 
     `control` always carries every key (defaults when the block is absent),
@@ -552,7 +553,7 @@ def parse_thesis_control(body: str) -> tuple[dict, str, list[dict]]:
     control["status"] = status
 
     mode = str(raw.get("mode", CONTROL_DEFAULTS["mode"])).strip().lower()
-    if mode not in THESIS_MODES:
+    if mode not in modes:
         print(f"[{_ts()}] Warning: unknown thesis mode {mode!r} — treating as standard.")
         mode = "standard"
     control["mode"] = mode
@@ -579,20 +580,23 @@ def parse_thesis_control(body: str) -> tuple[dict, str, list[dict]]:
 SECTION_HEADING_RE = re.compile(r"^##\s*(Thesis|Topic):\s*(.+?)\s*$",
                                 re.IGNORECASE | re.MULTILINE)
 TOPIC_STATUSES = {"active", "retired"}
+TOPIC_MODES = {"standard", "listings"}
 
 
 def parse_topic_control(body: str, title: str = "") -> dict:
     """Identity/lifecycle for a `## Topic:` block. Reuses the thesis control
-    parser (same id/aliases/status semantics); only those three fields matter.
+    parser (same id/aliases/status semantics); only those three fields matter,
+    plus `mode` (standard | listings), which picks the prompt and layout.
     `status: watch` has no meaning for a topic (every active topic already gets
     one lightweight call), so it is treated as active with a warning."""
-    control, clean_body, _ = parse_thesis_control(body)
+    control, clean_body, _ = parse_thesis_control(body, TOPIC_MODES)
     status = control["status"]
     if status not in TOPIC_STATUSES:
         print(f"[{_ts()}] Warning: topic {title!r} has status {status!r} — "
               "topics are only active or retired; treating as active.")
         status = "active"
     return {"id": control["id"], "aliases": control["aliases"], "status": status,
+            "mode": control["mode"],
             "retired_on": control["retired_on"], "retired_note": control["retired_note"],
             "body": clean_body}
 
@@ -1854,7 +1858,7 @@ def normalize_topic_meta(meta: dict | None) -> dict:
 def unit_topic(unit: dict) -> dict:
     """The topic identity payload for a manifest unit, in parse_research_file's
     shape. Tolerates a missing payload by falling back to the title slug."""
-    t = {"id": None, "aliases": [], "status": "active"}
+    t = {"id": None, "aliases": [], "status": "active", "mode": "standard"}
     t.update(unit.get("topic") or {})
     t["title"] = unit.get("title")
     t["body"] = unit.get("body")
@@ -1897,12 +1901,16 @@ def _shape_topic_text(text: str) -> str:
     return text
 
 
-def make_topic_result(topic: dict, raw: str | None, error: str | None = None) -> dict:
-    """Normalize one topic's raw response (or failure) into a render/record dict."""
+def make_topic_result(topic: dict, raw: str | None, error: str | None = None,
+                      report_date: str | None = None) -> dict:
+    """Normalize one topic's raw response (or failure) into a render/record dict.
+    `report_date` is only needed by listings topics, to diff against last week."""
     base = {"key": topic["id"], "keys": resolve_keys(topic), "title": topic["title"]}
     if raw is None:
         return {**base, "failed": True, "error": error, "text": None,
                 "meta": {"changed": False, "items": []}}
+    if topic.get("mode") == "listings":
+        return make_listings_result(topic, base, raw, report_date or date.today().isoformat())
     meta, cleaned = split_topic_block(raw)
     return {**base, "failed": False, "error": None, "text": _shape_topic_text(cleaned),
             "meta": normalize_topic_meta(meta)}
@@ -1927,24 +1935,347 @@ def build_topic_records(results: list[dict], report_date: str) -> dict:
     """Sidecar records keyed by topic id. Failed topics write nothing, so next
     week's continuity still sees the last successful record."""
     return {r["key"]: {"key": r["key"], "title": r["title"], "date": report_date,
-                       "changed": r["meta"]["changed"], "items": r["meta"]["items"]}
+                       "changed": r["meta"]["changed"], "items": r["meta"]["items"],
+                       **r.get("extra", {})}
             for r in results if not r.get("failed")}
+
+
+# ── Listings topics (`mode: listings`) ──────────────────────────────────────
+#
+# A standard topic asks "what was published this week?", which is the wrong
+# question when the reader is shopping: a good listing that has been up for a
+# month is still a good listing. A listings topic instead returns a shortlist of
+# things that can be acted on NOW (units for sale, buildings about to sell) as
+# JSON. The model does the finding; the script does the arithmetic, the
+# rendering, and the week-over-week tracking (new / price change / gone).
+
+LISTING_LIVE = {"active", "unconfirmed"}
+LISTING_GONE = {"in_contract", "sold", "off_market"}
+BUILDING_STAGES = {"selling": "Selling now", "launching": "Launching soon",
+                   "planned": "Planned"}
+LISTINGS_MAX = 12
+BUILDINGS_MAX = 10
+LISTING_MAX_MISSES = 2   # weeks a tracked listing may go unchecked before it is dropped
+JSON_BLOCK_RE = re.compile(r"```(?:json)?[ \t]*\n(.*?)\n[ \t]*```", re.DOTALL)
+
+
+def _to_num(value) -> float | None:
+    """'$1,395,000' / '1.4M' / '$1,300/mo' / 1395000 -> a positive number, else None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else None
+    m = re.search(r"(\d[\d,]*(?:\.\d+)?)\s*([kKmM]\b)?", str(value))
+    if not m:
+        return None
+    n = float(m.group(1).replace(",", ""))
+    n *= {"k": 1e3, "m": 1e6}.get((m.group(2) or "").lower(), 1)
+    return n or None
+
+
+def _http_url(value) -> str:
+    url = str(value or "").strip()
+    return url if re.match(r"https?://\S+$", url) else ""
+
+
+def _money(value: float | None) -> str:
+    return f"${value:,.0f}" if value else "?"
+
+
+def listing_key(item: dict) -> str:
+    """Identity of a unit across weeks: address plus unit number, slugged."""
+    return thesis_key(f"{item.get('address') or ''} {item.get('unit') or ''}")
+
+
+def parse_listings_response(response: str) -> dict | None:
+    """Pull the {"listings": [...], "buildings": [...]} object out of a response.
+    None when there isn't a usable one, which callers treat as a failed call."""
+    candidates = [m.group(1) for m in JSON_BLOCK_RE.finditer(response or "")]
+    start, end = (response or "").find("{"), (response or "").rfind("}")
+    if 0 <= start < end:
+        candidates.append(response[start:end + 1])
+    data = None
+    for text in candidates:
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("listings"), list):
+            data = obj
+            break
+    if data is None:
+        return None
+
+    def text(d: dict, key: str) -> str:
+        return " ".join(str(d.get(key) or "").split())
+
+    listings, seen = [], set()
+    for it in data["listings"]:
+        if not isinstance(it, dict):
+            continue
+        rec = {k: text(it, k) for k in ("address", "unit", "building", "area", "beds_baths",
+                                        "listed_on", "why", "to_confirm")}
+        rec["url"] = _http_url(it.get("url"))
+        for k in ("price", "sqft", "common_charges", "taxes"):
+            rec[k] = _to_num(it.get(k))
+        status = text(it, "status").lower().replace(" ", "_")
+        rec["status"] = status if status in LISTING_LIVE | LISTING_GONE else "unconfirmed"
+        key = listing_key(rec)
+        # Without an address and a link there is nothing to follow up on.
+        if not rec["address"] or not rec["url"] or key in seen:
+            continue
+        seen.add(key)
+        listings.append(rec)
+
+    buildings = []
+    for it in data.get("buildings") or []:
+        if not isinstance(it, dict):
+            continue
+        rec = {k: text(it, k) for k in ("name", "address", "area", "timing",
+                                        "two_bed_pricing", "next_step", "note")}
+        rec["url"] = _http_url(it.get("url"))
+        stage = text(it, "stage").lower()
+        rec["stage"] = stage if stage in BUILDING_STAGES else "planned"
+        if (rec["name"] or rec["address"]) and rec["url"]:
+            buildings.append(rec)
+    return {"listings": listings, "buildings": buildings[:BUILDINGS_MAX]}
+
+
+def build_listings_prompt(topic: dict, allow_web: bool, report_date: str,
+                          prior: tuple[str, dict] | None = None) -> str:
+    """One weekly call that returns a shortlist of actionable listings and
+    upcoming buildings as JSON. `prior` supplies last week's shortlist so each
+    entry is rechecked rather than forgotten."""
+    rec = prior[1] if prior else {}
+    tracked = rec.get("listings") or []
+    known = rec.get("buildings") or []
+    recheck = ""
+    if tracked:
+        rows = "\n".join(
+            f"- address: {x.get('address')} | unit: {x.get('unit')} | "
+            f"last price: {_money(x.get('price'))} | {x.get('url')}" for x in tracked)
+        recheck += (f"\nALREADY ON THE SHORTLIST (as of {prior[0]}):\n{rows}\n"
+                    "Recheck each one first. Return every one of them in `listings` with the "
+                    "same address and unit text, its current price, and its current status "
+                    "(including in_contract / sold / off_market if it is gone).\n")
+    if known:
+        rows = "\n".join(f"- {x.get('name') or x.get('address')} ({x.get('stage')}; "
+                         f"{x.get('timing')}) {x.get('url')}" for x in known)
+        recheck += (f"\nBUILDINGS ALREADY TRACKED:\n{rows}\n"
+                    "Return these again with updated stage, timing and pricing, unless they "
+                    "have sold out or no longer fit.\n")
+    search = ("Use WebSearch to find candidates and WebFetch to open each listing page. Run "
+              "separate searches per area; one broad search will not surface enough."
+              if allow_web else
+              "Web search is DISABLED this run. Return empty lists rather than listings "
+              "you cannot verify.")
+    guidance = topic.get("body") or "(no further guidance)"
+    return f"""You are finding real, currently available listings for someone who is shopping. \
+The output is a shortlist they will follow up on by contacting the seller, agent or sales office. \
+This is NOT a news digest: do not return market reports, rate news or commentary.
+
+SEARCH: {topic['title']}
+TODAY: {report_date}
+
+WHAT THE READER WANTS:
+{guidance}
+
+{search}
+{recheck}
+RULES FOR `listings` (individual units for sale, up to {LISTINGS_MAX}, best value first):
+- It does NOT need to be new this week. Anything on the market now that fits is in scope.
+- Leave out anything that clearly fails a stated requirement. If a requirement is merely \
+not mentioned on the page, keep the unit and name the gap in `to_confirm`.
+- Search results are full of old listings. Check each candidate for evidence that it is on the \
+market now (status, listing date, days on market). `status` is "active" only if a page you opened \
+this run shows it as currently for sale; use "unconfirmed" if it looks current but you could not \
+verify that. Leave out new candidates that are sold, in contract, off market, or show no sign \
+of activity in roughly the past six months.
+- `url` is the page for that specific unit, one you actually saw this run. NEVER invent, guess or \
+reconstruct a URL. No unit page means no entry.
+- Copy numbers from the page; use null for anything not shown. Never estimate. `common_charges` \
+and `taxes` are both PER MONTH in dollars (divide annual taxes by 12).
+- State what the page shows, not your explanation of it. If the history is odd (e.g. marked sold, \
+then relisted), describe it that way in `to_confirm` instead of guessing why.
+
+RULES FOR `buildings` (up to {BUILDINGS_MAX}): new developments in the wanted areas likely to have \
+units that fit, which are selling now, launching soon, or planned with sales expected within \
+about 18 months. Rental-only buildings do not count. `next_step` is concrete, e.g. join the \
+interest list on the building site, or ask the named sales team for 2BR availability. Say in \
+`timing` what the source actually states and its date; do not guess a launch date. Open the \
+building's page and look for target sales and delivery dates before saying none is given.
+
+Finding fewer than the maximum is fine. Do not pad with units that do not fit.
+
+OUTPUT: only this JSON in a ```json fence, with no other text. `why` is one sentence of at most \
+25 words on why the unit is worth a look, including any comparison that supports the price. \
+`stage` is one of selling | launching | planned. `status` is one of active | unconfirmed | \
+in_contract | sold | off_market.
+
+```json
+{{
+  "listings": [
+    {{"address": "123 Example Street", "unit": "4B", "building": "The Example", "area": "Neighborhood",
+     "price": 1395000, "beds_baths": "2BR/2BA", "sqft": 1050, "common_charges": 1100, "taxes": 750,
+     "status": "active", "listed_on": "YYYY-MM-DD or null", "url": "https://...",
+     "why": "...", "to_confirm": "requirements the page does not settle, or null"}}
+  ],
+  "buildings": [
+    {{"name": "The Example", "address": "123 Example Street", "area": "Neighborhood",
+     "stage": "launching", "timing": "...", "two_bed_pricing": "... or null",
+     "url": "https://...", "next_step": "...", "note": "..."}}
+  ]
+}}
+```
+"""
+
+
+def merge_listings(found: list[dict], prior_rec: dict | None,
+                   report_date: str) -> tuple[list[dict], list[dict], list[dict]]:
+    """Fold this week's finds into last week's shortlist. Returns
+    (live, gone, unchecked): `live` carries first_seen / first_price / prev_price,
+    `gone` are tracked units that left the market, and `unchecked` are tracked
+    units the model said nothing about (kept for a retry, then dropped)."""
+    prior = {listing_key(x): x for x in ((prior_rec or {}).get("listings") or [])}
+    live, gone, handled = [], [], set()
+    for it in found:
+        key = listing_key(it)
+        old = prior.get(key)
+        if old is None:   # same page, address typed differently
+            key, old = next(((k, x) for k, x in prior.items()
+                             if x.get("url") == it["url"] and k not in handled), (key, None))
+        if old is not None:
+            handled.add(key)
+        if it["status"] in LISTING_GONE:
+            if old:
+                gone.append(it)
+            continue
+        old = old or {}
+        price = it["price"] or old.get("price")
+        live.append({**it, "price": price, "misses": 0,
+                     "first_seen": old.get("first_seen") or report_date,
+                     "first_price": old.get("first_price") or price,
+                     "prev_price": old.get("price")})
+    unchecked = []
+    for key, x in prior.items():
+        misses = (x.get("misses") or 0) + 1
+        if key not in handled and misses < LISTING_MAX_MISSES:
+            unchecked.append({**x, "misses": misses})
+    return live[:LISTINGS_MAX], gone, unchecked
+
+
+def _listing_name(x: dict) -> str:
+    unit = str(x.get("unit") or "").lstrip("#")
+    name = x.get("address", "") + (f" #{unit}" if unit else "")
+    return _md_cell(name).replace("[", "(").replace("]", ")")
+
+
+def _listing_tag(x: dict, report_date: str) -> str:
+    if x["first_seen"] == report_date:
+        return "**New**"
+    price, prev = x.get("price"), x.get("prev_price")
+    if price and prev and price != prev:
+        arrow = "↓" if price < prev else "↑"
+        return f"**{arrow} {_money(abs(price - prev))} ({(price / prev - 1) * 100:+.1f}%)**"
+    return f"Since {x['first_seen']}"
+
+
+def render_listings(live: list[dict], gone: list[dict], unchecked: list[dict],
+                    buildings: list[dict], report_date: str) -> str:
+    out = ["#### Listings to follow up on", ""]
+    if live:
+        out += ["| | Listing | Area | Price | Sq ft | $/sq ft | Monthly (charges + tax) | Status |",
+                "|---|---|---|---|---|---|---|---|"]
+        for x in live:
+            price, sqft = x.get("price"), x.get("sqft")
+            cc, tax = x.get("common_charges"), x.get("taxes")
+            ppsf = _money(price / sqft) if price and sqft else "?"
+            monthly = (f"{_money(cc + tax)} ({_money(cc)} + {_money(tax)})" if cc and tax
+                       else f"{_money(cc)} + {_money(tax)}" if cc or tax else "?")
+            status = "On market" if x["status"] == "active" else "Unverified"
+            out.append(f"| {_listing_tag(x, report_date)} | [{_listing_name(x)}]({x['url']}) | "
+                       f"{_md_cell(x.get('area', ''))} | {_money(price)} | "
+                       f"{f'{sqft:,.0f}' if sqft else '?'} | {ppsf} | {monthly} | {status} |")
+        out.append("")
+        for x in live:
+            line = f"- **{_listing_name(x)}**"
+            if x.get("building"):
+                line += f" ({x['building']})"
+            line += f": {x.get('why') or 'fits the criteria.'}"
+            if x.get("to_confirm"):
+                line += f" _Ask about:_ {x['to_confirm']}"
+            out.append(line)
+    else:
+        out.append("No matching units found this week.")
+    if gone:
+        out += ["", "**Off the list:** " + "; ".join(
+            f"{_listing_name(x)} ({x['status'].replace('_', ' ')})" for x in gone)]
+    if unchecked:
+        out += ["", "**Not rechecked this week:** " + "; ".join(
+            f"[{_listing_name(x)}]({x['url']})" for x in unchecked)]
+
+    out += ["", "#### New buildings to watch", ""]
+    if buildings:
+        out += ["| Building | Area | Stage | Timing | 2BR pricing | Next step |",
+                "|---|---|---|---|---|---|"]
+        order = list(BUILDING_STAGES)
+        for b in sorted(buildings, key=lambda b: order.index(b["stage"])):
+            name = _md_cell(b["name"] or b["address"]).replace("[", "(").replace("]", ")")
+            out.append(f"| [{name}]({b['url']}) | {_md_cell(b['area'])} | "
+                       f"{BUILDING_STAGES[b['stage']]} | {_md_cell(b['timing']) or '?'} | "
+                       f"{_md_cell(b['two_bed_pricing']) or '?'} | "
+                       f"{_md_cell(b['next_step']) or '?'} |")
+        notes = [b for b in buildings if b["note"]]
+        if notes:
+            out.append("")
+            out += [f"- **{b['name'] or b['address']}**: {b['note']}" for b in notes]
+    else:
+        out.append("No upcoming or newly selling buildings found this week.")
+    return "\n".join(out)
+
+
+def make_listings_result(topic: dict, base: dict, raw: str, report_date: str) -> dict:
+    data = parse_listings_response(raw)
+    if data is None:
+        return {**base, "failed": True, "error": "unreadable listings response", "text": None,
+                "meta": {"changed": False, "items": []}}
+    prior = load_prior_topic(resolve_keys(topic), report_date)
+    live, gone, unchecked = merge_listings(data["listings"], prior[1] if prior else None,
+                                           report_date)
+    items = [{"headline": f"{_listing_name(x)} at {_money(x['price'])}",
+              "date": report_date, "url": x["url"]}
+             for x in live if x["first_seen"] == report_date]
+    return {**base, "failed": False, "error": None,
+            "text": render_listings(live, gone, unchecked, data["buildings"], report_date),
+            "meta": {"changed": bool(items or gone), "items": items},
+            "extra": {"listings": live + unchecked, "buildings": data["buildings"]}}
+
+
+def call_topic(topic: dict, allow_web: bool, report_date: str) -> str:
+    """Build the topic's prompt, call Claude, and return the raw response.
+    Raises if a listings topic comes back without usable JSON, so a batch slot
+    leaves the unit pending and retries it."""
+    prior = load_prior_topic(resolve_keys(topic), report_date)
+    listings = topic.get("mode") == "listings"
+    build = build_listings_prompt if listings else build_topic_prompt
+    raw = call_claude(build(topic, allow_web, report_date, prior), allow_web=allow_web)
+    if listings and parse_listings_response(raw) is None:
+        raise RuntimeError(f"listings response had no usable JSON: {raw[:300]!r}")
+    return raw
 
 
 def research_topic(topic: dict, allow_web: bool, report_date: str) -> dict:
     """Full-run path: one Claude call for one topic. A failed call becomes a
     'failed' result rather than a crash (auth failures still abort — every
     remaining call would fail the same way)."""
-    prior = load_prior_topic(resolve_keys(topic), report_date)
     try:
-        raw = call_claude(build_topic_prompt(topic, allow_web, report_date, prior),
-                          allow_web=allow_web)
+        raw = call_topic(topic, allow_web, report_date)
     except AuthError:
         raise
     except Exception as e:
         print(f"[{_ts()}]   Topic research failed: {str(e)[:200]}")
         return make_topic_result(topic, None, "call failed")
-    return make_topic_result(topic, raw)
+    return make_topic_result(topic, raw, report_date=report_date)
 
 
 # ── Main flow ───────────────────────────────────────────────────────────────
@@ -2172,7 +2503,8 @@ def create_manifest(theses_path: Path, monday: date, include_topics: bool = True
             "kind": "topic",
             "title": t["title"],
             "body": t["body"],
-            "topic": {"id": t["id"], "aliases": t["aliases"], "status": t["status"]},
+            "topic": {"id": t["id"], "aliases": t["aliases"], "status": t["status"],
+                      "mode": t["mode"]},
             "status": "pending",
             "attempts": 0,
             "last_error": None,
@@ -2297,11 +2629,7 @@ def run_research_next(args: argparse.Namespace) -> None:
                 warn_spent_suggestions(thesis, extract_tickers_from_response(analysis))
             unit["analysis_response"] = analysis_raw   # raw (incl. meta block); assemble re-splits
         elif unit["kind"] == "topic":
-            topic = unit_topic(unit)
-            prior = load_prior_topic(resolve_keys(topic), report_date)
-            unit["raw_response"] = call_claude(
-                build_topic_prompt(topic, allow_web, report_date, prior),
-                allow_web=allow_web)
+            unit["raw_response"] = call_topic(unit_topic(unit), allow_web, report_date)
         else:
             tracked = [unit_thesis(u) for u in manifest["units"] if u["kind"] in THESIS_KINDS]
             followed = [unit_topic(u) for u in manifest["units"] if u["kind"] == "topic"]
@@ -2407,7 +2735,8 @@ def run_assemble(args: argparse.Namespace) -> None:
         if u["kind"] == "topic":
             tp = unit_topic(u)
             if u["status"] == "done":
-                topic_results.append(make_topic_result(tp, u.get("raw_response") or ""))
+                topic_results.append(make_topic_result(
+                    tp, u.get("raw_response") or "", report_date=report_date))
             else:
                 topic_results.append(make_topic_result(
                     tp, None, f"not researched this batch, {u['attempts']} attempt(s)"))
