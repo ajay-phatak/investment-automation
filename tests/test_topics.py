@@ -242,6 +242,7 @@ def test_batch_researches_topic_unit_and_assembles_report(batch_env, monkeypatch
     assert "Pre." not in topic_prompt                      # no strategy preamble
     report = (reports / "2026-06-15_research.md").read_text(encoding="utf-8")
     assert report.startswith("# Weekly Research — 2026-06-15")
+    assert report.index("## At a glance") < report.index("## Research Updates")
     assert report.index("## Research Updates") < report.index("## Thesis: Only thesis")
     assert "### Battery tech\n\n#### What changed this week" in report
     assert "changed: true" not in report
@@ -389,6 +390,7 @@ def test_assemble_ignores_portfolio_response_from_an_old_unit_file(batch_env, mo
     assert "| SMH | up | $250.00 | +3.1% | semis ride the cycle. |" in sec
     assert sec.rstrip().endswith("**Next catalyst:** 2026-07-15 — earnings")
     assert report.index("## Thesis: Only thesis") < report.index("## Research suggestions")
+    assert report.index("## Research suggestions\n") < report.index("## Catalyst Calendar")
 
     side = json.loads((reports / "2026-06-15_research.json").read_text(encoding="utf-8"))
     assert "holdings" not in side["theses"][0] and "equity_index" not in side["theses"][0]

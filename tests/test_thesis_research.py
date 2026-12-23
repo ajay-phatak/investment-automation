@@ -1114,3 +1114,76 @@ def test_price_context_lists_closes_and_survives_an_outage(monkeypatch):
         raise RuntimeError("down")
     monkeypatch.setattr(tr, "enrich_tickers", boom)
     assert tr.build_price_context(["NVO"]) == ""
+
+
+# ── At a glance ─────────────────────────────────────────────────────────────
+
+def _glance_rec(title="Iran — long subtitle", **kw):
+    return {"title": title, "status": "active", "conviction": 2, "prior_conviction": 3,
+            "conviction_note": "slipping", "low_conviction_weeks": 1,
+            "catalysts": [{"date": "2026-12-29", "what": "at the edge"}], **kw}
+
+
+def test_glance_shows_conviction_moves_and_only_the_next_14_days():
+    rec = _glance_rec(catalysts=[
+        {"date": "2026-12-30", "what": "too far"}, {"date": "2026-12-29", "what": "at the edge"},
+        {"date": "2026-12-15", "what": "today"}, {"date": "2026-12-14", "what": "past"},
+        {"date": "soon", "what": "undated"}])
+    out = tr.render_at_a_glance([rec], [], [], "2026-12-15")
+    assert "- **Iran:** 2/5 ↓ — slipping" in out
+    assert out.index("**Tue Dec 15** · Iran: today") < out.index("**Tue Dec 29** · Iran: at the edge")
+    assert not any(x in out for x in ("too far", "past", "undated"))
+    assert "### Needs a decision\n- Nothing this week." in out
+
+
+def test_glance_asks_for_a_decision_on_stalled_or_spent_theses_but_not_watched_ones():
+    stalled = _glance_rec("Stalled", low_conviction_weeks=4)
+    spent = _glance_rec("Spent", catalysts=[])
+    parked = _glance_rec("Parked", status="watch", low_conviction_weeks=9, catalysts=[])
+    decide = tr.render_at_a_glance([stalled, spent, parked], [], [{"title": "Big idea — why"}],
+                                   "2026-12-15").split("### Needs a decision")[1]
+    assert "**Stalled:** conviction has been 2 or lower for 4 reports in a row" in decide
+    assert "**Spent:** no upcoming catalysts" in decide
+    assert "Parked" not in decide.split("### Next")[0]
+    assert "pass on:** Big idea\n" in decide
+
+
+def test_glance_covers_topics_missing_theses_and_price_warnings():
+    def topic(title, changed, items=(), **kw):
+        return {"title": title, "meta": {"changed": changed, "items": list(items)}, **kw}
+    out = tr.render_at_a_glance(
+        [_glance_rec()],
+        [topic("Health", True, [{"headline": "UK report"}, {"headline": "b"}]),
+         topic("Quiet", False), topic("Broken", False, failed=True),
+         topic("Condos", True, [{"headline": "x"}] * 3, extra={"listings": []})],
+        [], "2026-12-15", ["Lost thesis"], ["text\n> ⚠ **Price check:** off"])
+    assert "- **Health:** UK report (+1 more)" in out
+    assert "- **Condos:** 3 new on the shortlist" in out
+    assert "- **Broken:** ⚠ research failed" in out
+    assert "- **Lost thesis:** ⚠ not researched" in out
+    assert "_No real updates: Quiet_" in out
+    assert "a price in this section looks wrong" in out
+    assert tr.render_at_a_glance([], [], [], "2026-12-15") is None
+
+
+def test_short_title_drops_the_subtitle_and_cuts_at_a_word():
+    assert tr._short_title("Prohibition Unwind — Legalization is inevitable") == "Prohibition Unwind"
+    assert tr._short_title("GLP-1 Market Size Is Massively Underpriced Across the Chain") == (
+        "GLP-1 Market Size Is Massively Underpriced…")
+
+
+def test_glance_caps_a_crowded_fortnight():
+    cats = [{"date": "2026-12-16", "what": f"e{i}"} for i in range(11)]
+    out = tr.render_at_a_glance([_glance_rec(catalysts=cats)], [], [], "2026-12-15")
+    assert out.count("**Wed Dec 16**") == 8 and "and 3 more" in out
+
+
+def test_low_conviction_streak_breaks_on_recovery_and_on_a_reframe(tmp_path, monkeypatch):
+    monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
+    for day, conv, ver in (("01", 2, 1), ("08", 3, 1), ("15", 2, 1), ("22", 1, 1)):
+        (tmp_path / f"2026-06-{day}_research.json").write_text(json.dumps(
+            {"theses": [{"key": "t", "conviction": conv, "version": ver}]}), encoding="utf-8")
+    assert tr.low_conviction_weeks("t", 2, 1, "2026-06-29") == 3
+    assert tr.low_conviction_weeks("t", 2, 2, "2026-06-29") == 1    # just amended
+    assert tr.low_conviction_weeks("t", 3, 1, "2026-06-29") == 0
+    assert tr.low_conviction_weeks("t", None, 1, "2026-06-29") == 0
