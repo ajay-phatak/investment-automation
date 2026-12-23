@@ -10,7 +10,7 @@ It is a **research agent, not a trading agent** — it never sees your real posi
 
 1. You maintain `theses.md`, a plain Markdown file with one `## Thesis: …` block per belief (and `## Topic: …` blocks for subjects you just want to follow).
 2. For each thesis the script makes **one** Claude Code CLI (`claude -p`) call (WebSearch on). It returns a short **For** and **Against** (1–2 bullets each, ≤30 words), the indexes and stocks with upside/downside if the thesis plays out, and a one-line reason per ticker.
-3. Tickers the model returns are deduplicated and priced via Alpaca (with yfinance fallback), including a one-week change.
+3. Tickers the model returns are deduplicated and priced via Alpaca (with yfinance fallback), including a one-week change. Last week's names are also priced *before* the call and given to the model, and a price in the text that disagrees with market data gets a **Price check** warning under the table. Foreign listings show their own currency.
 4. A consolidated Markdown report (`# Weekly Research — {date}`) is saved to `reports/{date}_research.md`.
 
 What each report section looks like:
