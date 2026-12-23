@@ -664,6 +664,9 @@ def _week_change(price, close_5d_ago) -> float | None:
     return round(change, 4) if change == change else None
 
 
+RECENT_CLOSES = 7   # daily closes kept per ticker: a trading week plus its base
+
+
 def _fetch_alpaca_52w(tickers: list[str]) -> dict:
     """Pull ~1Y of daily bars from Alpaca for all tickers in one batched
     request. Returns {ticker: {price, low_52w, high_52w, chg_1w, source}} for
@@ -730,6 +733,8 @@ def _fetch_alpaca_52w(tickers: list[str]) -> dict:
             "low_52w": round(low_52w, 4),
             "high_52w": round(high_52w, 4),
             "chg_1w": _week_change(price, recent[-6].close if len(recent) > 5 else None),
+            "closes": {b.timestamp.astimezone(ET).date().isoformat(): round(b.close, 4)
+                       for b in recent[-RECENT_CLOSES:]},
             "source": f"alpaca-{ALPACA_FEED}",
         }
     return out
@@ -747,6 +752,8 @@ def _yf_history_1y(ticker: str):
     for attempt in range(YF_ATTEMPTS):
         try:
             hist = yf.Ticker(ticker).history(period="1y")
+            # Yahoo adds a row with no close for a session still in progress.
+            hist = hist.dropna(subset=["Close"]) if not hist.empty else hist
             if not hist.empty:
                 return hist, None
             last_err = "no data (delisted, OTC, or invalid?)"
@@ -774,6 +781,8 @@ def _fetch_yfinance_52w(tickers: list[str]) -> dict:
             "low_52w": round(float(low_52w), 4),
             "high_52w": round(float(high_52w), 4),
             "chg_1w": _week_change(price, hist["Close"].iloc[-6] if len(hist) > 5 else None),
+            "closes": {ts.date().isoformat(): round(float(c), 4)
+                       for ts, c in hist["Close"].iloc[-RECENT_CLOSES:].items()},
             "source": "yfinance",
         }
     failed = sorted(t for t, info in out.items() if "error" in info)
@@ -809,7 +818,10 @@ def _is_priced(info: dict | None) -> bool:
 # ── Ticker extraction & rendering ───────────────────────────────────────────
 
 YAML_BLOCK_RE = re.compile(r"```yaml\s*\n(.*?)\n```", re.DOTALL)
-TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
+# US-style symbols start with a letter. Many Asian ones start with a digit
+# (6324.T, 300124.SZ), and those need an exchange suffix to count, so dates and
+# plain numbers are never mistaken for tickers.
+TICKER_RE = re.compile(r"^(?:[A-Z][A-Z0-9.\-]{0,9}|\d[A-Z0-9]{0,5}\.[A-Z]{1,3})$")
 SUGGESTION_HEADING_RE = re.compile(r"^###\s*(Thesis|Topic):\s*(.+?)\s*$",
                                    re.IGNORECASE | re.MULTILINE)
 
@@ -886,11 +898,79 @@ def _fmt_change(value) -> str:
     return "—"
 
 
+# Trading currency by exchange suffix, so a yen price is never shown as dollars.
+SUFFIX_CURRENCY = {
+    "T": "JPY", "HK": "HKD", "SS": "CNY", "SZ": "CNY", "KS": "KRW", "KQ": "KRW",
+    "TW": "TWD", "TWO": "TWD", "NS": "INR", "BO": "INR", "SI": "SGD", "AX": "AUD",
+    "TO": "CAD", "V": "CAD", "NE": "CAD", "CN": "CAD", "L": "GBp", "SW": "CHF",
+    "CO": "DKK", "ST": "SEK", "OL": "NOK", "DE": "EUR", "F": "EUR", "PA": "EUR",
+    "AS": "EUR", "BR": "EUR", "MI": "EUR", "MC": "EUR", "HE": "EUR", "LS": "EUR",
+    "VI": "EUR", "IR": "EUR",
+}
+
+
+def _fmt_price(ticker: str, price: float) -> str:
+    """'$38.49' for a US symbol, '5,980.00 JPY' for a foreign listing."""
+    _, dot, suffix = ticker.rpartition(".")
+    if not dot or len(suffix) == 1 and suffix not in SUFFIX_CURRENCY:   # BRK.B
+        return f"${price:,.2f}"
+    return f"{price:,.2f} {SUFFIX_CURRENCY.get(suffix, '(local currency)')}"
+
+
+# "NVO was about +3.5% to $40.99 on 12-18": a ticker, a percentage move, then
+# the price it moved to, all in one sentence with a single percentage.
+# Deliberately narrow, so list prices, analyst targets and revenue figures don't
+# trigger it. The ticker itself is matched per priced name in check_price_claims.
+PRICE_CLAIM_TAIL = (
+    r"(?![\w.\-])(?P<gap>(?:(?!\.\s)[^$;|\n%]){0,60}?\d%(?:(?!\.\s)[^$;|\n%]){0,30}?)"
+    r"\bto \$(?P<price>\d[\d,]*(?:\.\d+)?)(?![\d%/]|[.,]\d|\s?(?:[BMKT]|bn|billion|million)\b)"
+    r"(?P<after>[^;|\n]{0,25})")
+CLAIM_DATE_RE = re.compile(
+    r"\bon (?:\d{4}-)?(?:(\d{2})-(\d{2})|"
+    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? (\d{1,2}))\b")
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+PRICE_CLAIM_TOLERANCE = 0.03
+
+
+def check_price_claims(text: str, enrichment: dict) -> list[str]:
+    """Warnings for prices the prose states that disagree with market data. A
+    claim with a date is held to that day's close; one without a date only has
+    to be near some recent close."""
+    warnings: list[str] = []
+    claims = [(t, m) for t in enrichment if _fmt_price(t, 1).startswith("$")
+              for m in re.finditer(r"(?<![\w.\-])" + re.escape(t) + PRICE_CLAIM_TAIL, text)]
+    for ticker, m in claims:
+        closes = enrichment[ticker].get("closes") or {}
+        # Another priced name in between means the price belongs to that one.
+        named = set(re.findall(r"[A-Z][A-Z0-9.\-]*", m["gap"])) & set(enrichment)
+        if not closes or named or re.search(r"target|revenue|EPS", m["gap"], re.IGNORECASE):
+            continue
+        claimed = float(m["price"].replace(",", ""))
+        day = CLAIM_DATE_RE.search(m["after"]) or CLAIM_DATE_RE.search(m["gap"])
+        if day:
+            mm, dd = (day[1], day[2]) if day[1] else (
+                f"{MONTHS.index(day[3]) + 1:02d}", f"{int(day[4]):02d}")
+            closes = {d: c for d, c in closes.items() if d[5:] == f"{mm}-{dd}"}
+            if not closes:      # not a session we hold data for
+                continue
+        when, actual = min(closes.items(), key=lambda kv: abs(kv[1] - claimed))
+        # Under half or over double is some other dollar figure, not the share price.
+        if not 0.5 < claimed / actual < 2:
+            continue
+        if abs(claimed / actual - 1) > PRICE_CLAIM_TOLERANCE:
+            warnings.append(
+                f"> ⚠ **Price check:** the text puts {ticker} at {_fmt_price(ticker, claimed)}, but "
+                f"{'it closed' if day else 'the nearest recent close is'} "
+                f"{_fmt_price(ticker, actual)} on {when}. Trust the table.")
+    return list(dict.fromkeys(warnings))
+
+
 def render_names_to_watch(analysis: str, enrichment: dict) -> str:
     """Collapse the model's Indexes + Stocks + Notes sections into one
     `### Names to watch` table (Ticker | Side | Price | 1w | Why): indexes
     first, then stocks, with each ticker's Notes line as its Why. Price and 1w
-    come from enrichment; unpriced names show "—". Text without any parseable
+    come from enrichment; unpriced names show "—". Any price in the prose that
+    disagrees with market data is flagged under the table. Text without any parseable
     ticker block (a watch-mode response, say) is returned untouched."""
     matches = list(NAMES_SECTION_RE.finditer(analysis))
     rows: list[tuple[str, str]] = []
@@ -918,12 +998,15 @@ def render_names_to_watch(analysis: str, enrichment: dict) -> str:
             continue
         seen.add((ticker, side))
         info = enrichment.get(ticker)
-        price, week = (f"${info['price']:.2f}", _fmt_change(info.get("chg_1w"))) \
+        price, week = (_fmt_price(ticker, info["price"]), _fmt_change(info.get("chg_1w"))) \
             if _is_priced(info) else ("—", "—")
         lines.append(f"| {ticker} | {side} | {price} | {week} | "
                      f"{_md_cell(notes.get(ticker, '')) or '—'} |")
     kept = NAMES_SECTION_RE.sub("", analysis).strip()
     table = "\n".join(lines)
+    warnings = check_price_claims(kept, enrichment)
+    if warnings:
+        table += "\n\n" + "\n>\n".join(warnings)
     return f"{kept}\n\n{table}" if kept else table
 
 
@@ -1466,6 +1549,53 @@ def build_prior_context(prior_date: str, rec: dict, today: str,
     return "\n".join(lines)
 
 
+def prior_tickers(prior: tuple[str, dict] | None) -> list[str]:
+    """The names last week's take put forward. Sidecars written before the
+    `tickers` field existed fall back to that week's Names to watch table."""
+    if not prior:
+        return []
+    prior_date, rec = prior
+    if "tickers" in rec:
+        return list(rec["tickers"] or [])
+    try:
+        report = (REPORTS_DIR / f"{prior_date}_research.md").read_text(encoding="utf-8")
+    except OSError:
+        return []
+    _, found, rest = report.partition(f"## Thesis: {rec.get('title')}\n")
+    if not found:
+        return []
+    section = re.split(r"^## ", rest, maxsplit=1, flags=re.MULTILINE)[0]
+    cells = re.findall(r"^\| ([^|\s]+) \| (?:up|down) \|", section, re.MULTILINE)
+    return [t for t in dict.fromkeys(cells) if TICKER_RE.match(t)]
+
+
+def build_price_context(tickers: list[str]) -> str:
+    """Market data for last week's names, fetched before the call so the
+    analysis argues from real closes rather than whatever a web page says.
+    Best-effort: a data outage must not cost the week's research."""
+    if not tickers:
+        return ""
+    try:
+        enrichment = enrich_tickers(tickers)
+    except Exception as e:
+        print(f"[{_ts()}]   Price lookup failed ({e}) — researching without it.")
+        return ""
+    lines = []
+    for t in tickers:
+        info = enrichment.get(t)
+        if not _is_priced(info):
+            continue
+        closes = ", ".join(f"{d} {c:,.2f}" for d, c in (info.get("closes") or {}).items())
+        lines.append(f"- {t}: {_fmt_price(t, info['price'])}, 1w {_fmt_change(info.get('chg_1w'))}"
+                     + (f" (daily closes: {closes})" if closes else ""))
+    if not lines:
+        return ""
+    return ("MARKET DATA — real prices for the names you listed last time:\n" + "\n".join(lines)
+            + "\nThese are authoritative. Where a web page disagrees, use these, and work out any "
+              "daily or weekly move from these closes. For a name not listed here, state a price "
+              "or move only if a source gives it for that exact date.")
+
+
 def _md_cell(text: str) -> str:
     """Make free text safe for a markdown table cell (pipes would split it)."""
     return str(text).replace("|", "/").replace("\n", " ").strip()
@@ -1616,6 +1746,8 @@ def compute_and_render(results: list[dict], report_date: str) -> tuple[list[str]
             "conviction": meta["conviction"], "direction": meta["direction"],
             "conviction_note": meta["conviction_note"], "catalysts": meta["catalysts"],
             "catalyst_outcomes": meta["catalyst_outcomes"],
+            # A watch pass lists no names, so it keeps the last known ones.
+            "tickers": r.get("tickers") or prior_tickers(prior),
             "prior_report_date": prior_date,
         })
     return sections, records
@@ -2344,6 +2476,9 @@ def run(args: argparse.Namespace) -> str:
         amendment = detect_amendment(thesis, prior[1]) if prior else None
         prior_context = (build_prior_context(prior[0], prior[1], report_date, amendment)
                          if prior else None)
+        if prior_context:
+            prior_context = "\n\n".join(
+                filter(None, [prior_context, build_price_context(prior_tickers(prior))]))
         past_cats = past_catalysts(prior[1], report_date) if prior else []
         if amendment:
             print(f"[{_ts()}]   Amended since {prior[0]}: "
@@ -2366,6 +2501,7 @@ def run(args: argparse.Namespace) -> str:
             "title": thesis["title"], "meta": normalize_meta(meta),
             "version": thesis["version"], "amendments": thesis["amendments"],
             "status": thesis["status"], "mode": thesis["mode"],
+            "tickers": list(dict.fromkeys(tickers)),
             "rendered_analysis": render_names_to_watch(analysis, enrichment),
         })
 
@@ -2619,6 +2755,9 @@ def run_research_next(args: argparse.Namespace) -> None:
             amendment = detect_amendment(thesis, prior[1]) if prior else None
             prior_context = (build_prior_context(prior[0], prior[1], report_date, amendment)
                              if prior else None)
+            if prior_context:
+                prior_context = "\n\n".join(
+                    filter(None, [prior_context, build_price_context(prior_tickers(prior))]))
             past_cats = past_catalysts(prior[1], report_date) if prior else []
             build_prompt = build_watch_prompt if watching else build_analysis_prompt
             analysis_raw = call_claude(
@@ -2722,6 +2861,7 @@ def run_assemble(args: argparse.Namespace) -> None:
                 "version": ut["version"], "amendments": ut["amendments"],
                 "status": ut["status"], "mode": ut["mode"],
                 "meta": normalize_meta(p["meta"]),
+                "tickers": list(dict.fromkeys(extract_tickers_from_response(p["cleaned"]))),
                 "rendered_analysis": render_names_to_watch(p["cleaned"], enrichment),
             })
     thesis_sections, records = compute_and_render(results, report_date)

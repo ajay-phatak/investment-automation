@@ -448,3 +448,27 @@ def test_full_run_makes_one_call_per_thesis_plus_suggestions(batch_env, monkeypa
     assert "| SMH | up | $10.00 | +1.0% | semis ride the cycle. |" in report
     assert report.rstrip().endswith("Watch confinement results.\n```")  # suggestions last
     assert "Portfolio" not in report
+
+
+def test_weekend_batch_prices_last_weeks_names_and_stores_this_weeks(batch_env, monkeypatch):
+    reports, args = batch_env
+    reports.mkdir(parents=True)
+    (reports / "2026-06-08_research.json").write_text(json.dumps({"theses": [
+        {"key": "only-thesis", "title": "Only thesis", "conviction": 3,
+         "tickers": ["NVDA"]}]}), encoding="utf-8")
+    monkeypatch.setattr(tr, "enrich_tickers", lambda tickers: {
+        t: {"price": 10.0, "chg_1w": 0.01, "closes": {"2026-06-12": 10.0}} for t in tickers})
+    prompts = []
+
+    def fake_claude(prompt, allow_web=True):
+        prompts.append(prompt)
+        if "TOPIC: Battery tech" in prompt:
+            return TOPIC_RESPONSE
+        return SUGGESTIONS_RESPONSE if "## Research suggestions" in prompt else OLD_UNIT_ANALYSIS
+
+    monkeypatch.setattr(tr, "call_claude", fake_claude)
+    for _ in range(3):
+        tr.run_research_next(args)
+    assert "- NVDA: $10.00, 1w +1.0% (daily closes: 2026-06-12 10.00)" in prompts[0]
+    side = json.loads((reports / "2026-06-15_research.json").read_text(encoding="utf-8"))
+    assert side["theses"][0]["tickers"] == ["SMH"]

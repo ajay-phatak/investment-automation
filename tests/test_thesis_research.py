@@ -1022,3 +1022,95 @@ def test_analysis_prompt_since_last_week_is_short_and_only_with_prior_context():
                                       prior_context="CONTINUITY — prior take")
     assert prompt.index("### Since last week") < prompt.index("### For")
     assert "2-3 bullets, numbers and dates only" in prompt
+
+
+# ── Foreign tickers, currencies and price grounding ─────────────────────────
+
+def test_extract_tickers_accepts_digit_led_foreign_symbols_only_with_a_suffix():
+    found = tr.extract_tickers_from_response(
+        '```yaml\nupside: [6324.T, 300124.SZ, 277810.KQ, 0700.HK]\n'
+        'downside: ["2026-12-21", "3.5", "2027", NVDA]\n```')
+    assert found == ["6324.T", "300124.SZ", "277810.KQ", "0700.HK", "NVDA"]
+
+
+def test_fmt_price_uses_the_listing_currency():
+    assert tr._fmt_price("NVO", 38.49) == "$38.49"
+    assert tr._fmt_price("BRK.B", 500) == "$500.00"
+    assert tr._fmt_price("6324.T", 5980) == "5,980.00 JPY"
+    assert tr._fmt_price("VWS.CO", 165.3) == "165.30 DKK"
+    assert "$" not in tr._fmt_price("ABC.XX", 10)
+
+
+def test_yf_history_drops_the_unfinished_session(monkeypatch):
+    import pandas as pd
+    df = pd.DataFrame({"Close": [10.0, 11.0, float("nan")]},
+                      index=pd.to_datetime(["2026-12-21", "2026-12-22", "2026-12-23"]))
+    monkeypatch.setattr(tr.yf, "Ticker", lambda t: type("T", (), {
+        "history": lambda self, period: df})())
+    hist, err = tr._yf_history_1y("6324.T")
+    assert err is None and hist["Close"].iloc[-1] == 11.0
+
+
+CLAIM_PX = {
+    "NVO": {"price": 38.49, "chg_1w": -0.05,
+            "closes": {"2026-12-16": 39.61, "2026-12-17": 40.21, "2026-12-18": 38.49}},
+    "LLY": {"price": 1316.2, "chg_1w": -0.04, "closes": {"2026-12-18": 1316.2}},
+}
+
+
+@pytest.mark.parametrize("text", [
+    "NVO was about +3.5% to $40.99 on 12-18.",
+    "NVO rose 3.5% to $40.99 on 2026-12-18.",
+    "NVO rose 3.5% to $40.99 on Dec 18.",
+    # verbatim from the 2026-12-21 report: "US" must not be taken as the ticker
+    "US launch is early January 2027. NVO was about +3.5% to $40.99 on 12-18.",
+    "LLY fell 4%, NVO rose 3.5% to $40.99 on 12-18.",
+])
+def test_price_claim_that_contradicts_the_close_is_flagged(text):
+    [warning] = tr.check_price_claims(text, CLAIM_PX)
+    assert "$40.99" in warning and "$38.49 on 2026-12-18" in warning
+
+
+@pytest.mark.parametrize("text", [
+    "[LLY fell 4.35% for the week to $1,315](https://x.test/a).",   # right
+    "NVO rose 1.5% to $40.20 on 12-17.",                            # right for that day
+    "NVO rose 3.5% to $40.99 on 11-02.",                            # no data for that day
+    "LLY up 2% as Morgan Stanley raised its target 5% to $1,795.",  # analyst target
+    "LLY cut its list price 50% to $299.",                          # product price
+    "ZZZ fell 9% to $4.00 on 12-18.",                               # unpriced name
+    "NVO +2%, ZZZ -9% to $30.00 on 12-18.",                         # someone else's price
+    "NVO sales +39% to $24.4B on volume.",                          # company figure
+    "NVO slipped 1%. A rival fell 9% to $30.00 on 12-18.",          # next sentence
+])
+def test_price_claims_left_alone(text):
+    assert tr.check_price_claims(text, CLAIM_PX) == []
+
+
+def test_price_warning_lands_under_the_names_table():
+    text = ("### Since last week\n- NVO was +3.5% to $40.99 on 12-18.\n\n"
+            "### Stocks\n```yaml\nupside: [NVO]\n```\n")
+    out = tr.render_names_to_watch(text, CLAIM_PX)
+    assert out.index("| NVO | up | $38.49 |") < out.index("Price check")
+
+
+def test_prior_tickers_prefers_the_record_then_reads_the_old_report(tmp_path, monkeypatch):
+    monkeypatch.setattr(tr, "REPORTS_DIR", tmp_path)
+    (tmp_path / "2026-12-21_research.md").write_text(
+        "## Thesis: Robots\n\n| Ticker | Side | Price |\n|---|---|---|\n"
+        "| BOTZ | up | $1 |\n| 6324.T | up | — |\n\n---\n\n"
+        "## Thesis: Other\n\n| XYZ | up | $1 |\n", encoding="utf-8")
+    assert tr.prior_tickers(("2026-12-21", {"title": "Robots"})) == ["BOTZ", "6324.T"]
+    assert tr.prior_tickers(("2026-12-21", {"title": "Robots", "tickers": ["A"]})) == ["A"]
+    assert tr.prior_tickers(("2026-12-14", {"title": "Robots"})) == []
+    assert tr.prior_tickers(None) == []
+
+
+def test_price_context_lists_closes_and_survives_an_outage(monkeypatch):
+    monkeypatch.setattr(tr, "enrich_tickers", lambda ts: CLAIM_PX)
+    block = tr.build_price_context(["NVO", "MISSING"])
+    assert "2026-12-18 38.49" in block and "MISSING" not in block
+
+    def boom(ts):
+        raise RuntimeError("down")
+    monkeypatch.setattr(tr, "enrich_tickers", boom)
+    assert tr.build_price_context(["NVO"]) == ""
