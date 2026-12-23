@@ -15,9 +15,11 @@ It is a **research agent, not a trading agent** — it never sees your real posi
 
 What each report section looks like:
 
-- **Research Updates** (first, if you follow topics) and the **Catalyst Calendar**.
+- **At a glance** (first): what changed, what needs a decision, and catalysts due in the next 14 days. It is computed from the rest of the report, with no extra Claude call. A thesis is put up for a decision when its conviction has been 2 or lower for four reports in a row, or when it has no upcoming catalysts. Bumping its `version` restarts that count; theses on `watch` are left alone.
+- **Research Updates** (if you follow topics).
 - **`## Thesis: …`** per thesis: a one-line `**Conviction 4/5 ↑** — note` directly under the heading (arrow vs last week), then *Since last week* (when there is history), *For*, *Against*, a single **Names to watch** table (`Ticker | Side | Price | 1w | Why`, indexes first), and a closing `**Next catalyst:** YYYY-MM-DD — what`.
 - **Research suggestions**: 2–3 developments adjacent to what you track, each labeled *Thesis* (has a market angle) or *Topic* (worth following, no trade), with "why you'd care", "why now" and a fenced, ready-to-paste `theses.md` entry. Past suggestions are fed back so it stops re-pitching ideas you passed on.
+- **Catalyst Calendar**: every upcoming catalyst, nearest first.
 - **Catalyst resolutions** (last, once any flagged catalyst has come due).
 
 ## Week-over-week tracking
@@ -34,7 +36,7 @@ without complaint; those fields are ignored.
   what changed, whether the catalysts you flagged actually fired, and whether price
   action confirmed or contradicted the thesis — and the conviction line shows the move
   with an arrow.
-- **Catalyst calendar.** Each report opens with a forward-looking timeline aggregating
+- **Catalyst calendar.** Each report closes with a forward-looking timeline aggregating
   every thesis's flagged catalysts — what fires next, when, and for which thesis.
 - **Catalyst resolutions.** When a flagged catalyst's date passes, the next analysis pass
   must return a structured verdict (`for | against | mixed | pending`) on what actually

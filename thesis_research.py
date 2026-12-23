@@ -1631,6 +1631,106 @@ def render_catalyst_calendar(records: list[dict], report_date: str) -> str | Non
     return "\n".join(lines)
 
 
+GLANCE_DAYS = 14           # how far ahead the opening summary looks
+GLANCE_MAX_CATALYSTS = 8
+LOW_CONVICTION = 2         # at or below this, a thesis is not earning its place...
+LOW_CONVICTION_WEEKS = 4   # ...and after this many reports in a row, that needs a decision
+
+
+def _short_title(title: str, limit: int = 45) -> str:
+    """The part of a title before its dash, trimmed at a word if still long."""
+    text = re.split(r"\s+[—–]\s+", " ".join(str(title).split()), maxsplit=1)[0]
+    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+
+
+def low_conviction_weeks(keys: str | list[str], conviction: int | None, version: int,
+                         report_date: str) -> int:
+    """Reports in a row, this one included, at low conviction under the current
+    framing. Amending a thesis restarts the count: that WAS the decision."""
+    weeks, before = 0, report_date
+    while isinstance(conviction, int) and conviction <= LOW_CONVICTION:
+        weeks += 1
+        prior = load_prior_state(keys, before)
+        if not prior or _to_int(prior[1].get("version"), 1) != version:
+            break
+        before, conviction = prior[0], prior[1].get("conviction")
+    return weeks
+
+
+def render_at_a_glance(records: list[dict], topic_results: list[dict],
+                       scan_records: list[dict], report_date: str,
+                       missing: list[str] | None = None,
+                       thesis_sections: list[str] | None = None) -> str | None:
+    """The opening half page: what changed, what needs a decision, and what is
+    due soon. Built only from data the report already holds, so it costs no
+    model call and cannot disagree with the sections below it. `thesis_sections`
+    (aligned to `records`) lets it point at sections carrying a price warning."""
+    anchor = date.fromisoformat(report_date)
+    changed, decide, due = [], [], []
+
+    for i, rec in enumerate(records):
+        name = _short_title(rec["title"])
+        line = render_conviction_line(rec, rec.get("prior_conviction"))
+        line = f"- **{name}:** " + line.replace("**", "").replace("Conviction ", "", 1)
+        if thesis_sections and "**Price check:**" in thesis_sections[i]:
+            line += " _(⚠ a price in this section looks wrong; see its Price check)_"
+        changed.append(line)
+
+        upcoming = 0
+        for c in rec.get("catalysts") or []:
+            try:
+                d = date.fromisoformat(str(c.get("date", "")))
+            except ValueError:
+                continue
+            if d >= anchor:
+                upcoming += 1
+                if (d - anchor).days <= GLANCE_DAYS:
+                    due.append((d, name, str(c.get("what", ""))))
+        if rec.get("status") == "watch":
+            continue        # already parked, so neither nudge applies
+        weeks = rec.get("low_conviction_weeks") or 0
+        if weeks >= LOW_CONVICTION_WEEKS:
+            decide.append(f"- **{name}:** conviction has been {LOW_CONVICTION} or lower for "
+                          f"{weeks} reports in a row. Amend it, move it to watch, or retire it?")
+        if not upcoming:
+            decide.append(f"- **{name}:** no upcoming catalysts left. Is there still a trade here?")
+
+    for title in missing or []:
+        changed.append(f"- **{_short_title(title)}:** ⚠ not researched this week")
+    quiet = []
+    for r in topic_results:
+        name, items = _short_title(r["title"]), r["meta"]["items"]
+        if r.get("failed"):
+            changed.append(f"- **{name}:** ⚠ research failed this week")
+        elif not r["meta"]["changed"]:
+            quiet.append(name)
+        elif "listings" in r.get("extra", {}):
+            changed.append(f"- **{name}:** " + (f"{len(items)} new on the shortlist" if items
+                                                else "units came off the shortlist"))
+        else:
+            more = f" (+{len(items) - 1} more)" if len(items) > 1 else ""
+            changed.append(f"- **{name}:** "
+                           + (f"{items[0]['headline']}{more}" if items else "updated"))
+    if quiet:
+        changed.append(f"- _No real updates: {', '.join(quiet)}_")
+    if scan_records:
+        decide.append("- **New ideas to adopt or pass on:** "
+                      + "; ".join(_short_title(s["title"], 90) for s in scan_records))
+    if not changed and not decide:
+        return None
+
+    due.sort()
+    soon = [f"- **{d:%a} {d:%b} {d.day}** · {name}: {what}"
+            for d, name, what in due[:GLANCE_MAX_CATALYSTS]]
+    if len(due) > GLANCE_MAX_CATALYSTS:
+        soon.append(f"- _…and {len(due) - GLANCE_MAX_CATALYSTS} more in the Catalyst Calendar_")
+    return "\n\n".join([
+        "## At a glance",
+        "### What changed\n" + "\n".join(changed or ["- Nothing to report."]),
+        "### Needs a decision\n" + "\n".join(decide or ["- Nothing this week."]),
+        f"### Next {GLANCE_DAYS} days\n" + "\n".join(soon or ["- No catalysts due."])])
+
+
 OUTCOME_MARKS = {"for": "✓", "against": "✗", "mixed": "~", "pending": "⏳", "unscored": "?"}
 
 
@@ -1745,6 +1845,9 @@ def compute_and_render(results: list[dict], report_date: str) -> tuple[list[str]
             "version": version, "version_started": version_started,
             "conviction": meta["conviction"], "direction": meta["direction"],
             "conviction_note": meta["conviction_note"], "catalysts": meta["catalysts"],
+            "prior_conviction": prior_conv,
+            "low_conviction_weeks": low_conviction_weeks(
+                r.get("keys") or key, meta["conviction"], version, report_date),
             "catalyst_outcomes": meta["catalyst_outcomes"],
             # A watch pass lists no names, so it keeps the last known ones.
             "tickers": r.get("tickers") or prior_tickers(prior),
@@ -2513,9 +2616,7 @@ def run(args: argparse.Namespace) -> str:
         topic_results.append(research_topic(topic, allow_web, report_date))
 
     sections, records = compute_and_render(results, report_date)
-    calendar = render_catalyst_calendar(records, report_date)
-    if calendar:
-        sections.insert(0, calendar)
+    thesis_sections = list(sections)
     updates = render_research_updates(topic_results)
     if updates:
         sections.insert(0, updates)
@@ -2529,6 +2630,13 @@ def run(args: argparse.Namespace) -> str:
         sections.append(render_suggestions_section(response))
         scan_records = build_suggestion_records(parse_scan_suggestions(response), report_date)
 
+    glance = render_at_a_glance(records, topic_results, scan_records, report_date,
+                                thesis_sections=thesis_sections)
+    if glance:
+        sections.insert(0, glance)
+    calendar = render_catalyst_calendar(records, report_date)
+    if calendar:
+        sections.append(calendar)
     resolutions = render_catalyst_resolutions(records, report_date, build_alias_map(theses))
     if resolutions:
         sections.append(resolutions)
@@ -2896,12 +3004,17 @@ def run_assemble(args: argparse.Namespace) -> None:
             else:
                 sections.append(f"{SUGGESTIONS_HEADING}\n\n{placeholder}")
 
-    calendar = render_catalyst_calendar(records, report_date)
-    if calendar:
-        sections.insert(0, calendar)
     updates = render_research_updates(topic_results)
     if updates:
         sections.insert(0, updates)
+    missing = [u["title"] for u in units if u["kind"] in THESIS_KINDS and u["status"] != "done"]
+    glance = render_at_a_glance(records, topic_results, scan_records, report_date,
+                                missing, thesis_sections)
+    if glance:
+        sections.insert(0, glance)
+    calendar = render_catalyst_calendar(records, report_date)
+    if calendar:
+        sections.append(calendar)
 
     retired = manifest.get("retired") or []
     resolutions = render_catalyst_resolutions(
